@@ -1,0 +1,9 @@
+[project]
+name = "ai-debate-desk"
+version = "0.1.0"
+description = "Manual relay demo for ChatGPT x Claude cross-review workflows."
+requires-python = ">=3.11"
+
+[project.scripts]
+ai-debate = "ai_debate.cli:main"
+ai-debate-doctor = "ai_debate.doctor:main"

@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# Local run artifacts
+debates/
+web_inputs/
+chats/
+logs/
+web.log
+
+# Local env/config
+.env
+.env.local
+config/models.local.toml
+.venv/
+node_modules/

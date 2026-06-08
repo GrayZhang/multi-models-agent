@@ -1,0 +1,37 @@
+# Copy this file to config/models.local.toml and enable the models you need.
+# Local CLI models are built in, so you only need this file for API models or overrides.
+
+[models.openai_gpt]
+enabled = false
+type = "api"
+provider = "openai"
+label = "OpenAI GPT"
+model = "gpt-5.5"
+api_key_env = "OPENAI_API_KEY"
+capabilities = ["text"]
+max_tokens = 4096
+timeout = 120
+
+[models.anthropic_opus]
+enabled = false
+type = "api"
+provider = "anthropic"
+label = "Claude Opus API"
+model = "claude-opus-4-8"
+api_key_env = "ANTHROPIC_API_KEY"
+capabilities = ["text"]
+max_tokens = 4096
+timeout = 120
+
+[models.openai_compatible]
+enabled = false
+type = "api"
+provider = "openai-compatible"
+label = "OpenAI Compatible"
+model = "your-model-name"
+api_key_env = "COMPATIBLE_API_KEY"
+base_url = "https://example.com/v1"
+capabilities = ["text"]
+max_tokens = 4096
+timeout = 120
+
