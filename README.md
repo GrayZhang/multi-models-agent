@@ -84,6 +84,19 @@ ANTHROPIC_API_KEY=sk-ant-...
 - Anthropic Messages API
 - OpenAI-compatible chat completions API
 
+## Agent Runtime
+
+可以在 `config/models.local.toml` 里启用本地 Agent。Agent 会像普通模型一样出现在模型下拉框里，但它会先调用白名单工具，再基于工具结果回复。
+
+第一版内置的是 native runtime，只开放只读工具：
+
+- `app.get_state`
+- `models.status`
+- `project.search`
+- `chat.summarize`
+
+示例见 `config/models.example.toml` 里的 `models.local_dev_agent`。启用后，网页会显示 Agent 的计划、工具调用和工具结果卡片。
+
 ## Agent Deployment
 
 给其他 agent 接手时，让它先读：

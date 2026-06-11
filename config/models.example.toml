@@ -35,3 +35,22 @@ capabilities = ["text"]
 max_tokens = 4096
 timeout = 120
 
+[models.local_dev_agent]
+enabled = false
+type = "agent"
+label = "Agent · 本地开发助手"
+base_model = "codex"
+runtime = "native"
+capabilities = ["text", "files", "file_read", "streaming"]
+tools = [
+  "app.get_state",
+  "models.status",
+  "project.search",
+  "chat.summarize"
+]
+approval_required = [
+  "doctor.smoke",
+  "config.write_model"
+]
+max_steps = 6
+timeout = 900

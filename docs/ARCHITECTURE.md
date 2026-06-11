@@ -66,6 +66,15 @@ The server:
 5. Parses `<reasoning_summary>` and `<answer>`
 6. Saves the assistant message
 
+## Agent Runtime
+
+Planned agent support is described in `docs/AGENT_RUNTIME_DESIGN.md`.
+
+The intended direction is to keep agents inside the same model selector by adding
+`type = "agent"` configs. An agent uses a ready base model plus a whitelist of
+tools, streams visible tool events to the web UI, and asks for explicit approval
+before quota-consuming or write actions.
+
 ## Attachments
 
 Text files are embedded into the prompt as previews.
@@ -82,4 +91,3 @@ Runtime data is stored locally:
 - `logs/`
 
 These directories are ignored by git.
-

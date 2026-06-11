@@ -15,3 +15,10 @@ web.log
 config/models.local.toml
 .venv/
 node_modules/
+
+# Generated design/video artifacts
+.agents/skills/
+skills-lock.json
+video/
+web/ui-concepts/
+web/ui-concepts-v2/

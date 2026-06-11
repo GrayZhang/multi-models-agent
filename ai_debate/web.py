@@ -4,6 +4,7 @@ import json
 import base64
 import binascii
 import mimetypes
+import queue
 import re
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ from ai_debate.cli import (
     require_cli,
     slugify,
 )
+from ai_debate.agent_runtime import run_native_agent
 from ai_debate.model_registry import (
     ModelConfig,
     all_model_statuses,
@@ -33,6 +35,7 @@ from ai_debate.model_registry import (
     model_config_payload,
     model_status as registry_model_status,
     runtime_model_for_config,
+    save_agent_model,
     save_api_model,
 )
 
@@ -44,6 +47,9 @@ MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
 MAX_TOTAL_ATTACHMENT_BYTES = 32 * 1024 * 1024
 MAX_TEXT_ATTACHMENT_CHARS = 12000
 MAX_IMAGE_OCR_CHARS = 12000
+CONTEXT_RECENT_MESSAGES = 14
+CONTEXT_OLDER_MESSAGE_CHARS = 900
+CONTEXT_MAX_CHARS = 120000
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 CHAT_LOCK = threading.Lock()
@@ -86,6 +92,27 @@ def bytes_response(
     handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
     handler.wfile.write(payload)
+
+
+def start_sse_response(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(HTTPStatus.OK)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+
+
+def sse_send(handler: BaseHTTPRequestHandler, event: str, data: object) -> bool:
+    payload = json.dumps(data, ensure_ascii=False)
+    lines = [f"event: {event}"]
+    lines.extend(f"data: {line}" for line in payload.splitlines() or [""])
+    raw = ("\n".join(lines) + "\n\n").encode("utf-8")
+    try:
+        handler.wfile.write(raw)
+        handler.wfile.flush()
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        return False
 
 
 def read_body(handler: BaseHTTPRequestHandler) -> dict:
@@ -596,12 +623,88 @@ def format_chat_message(index: int, message: dict) -> str:
     return f"## Message {index:02d} - {role}\n\n{content or '(empty)'}{reasoning_block}{attachment_block}"
 
 
-def build_chat_prompt(session: dict, model: str) -> str:
-    history = "\n\n---\n\n".join(
-        format_chat_message(index, message)
-        for index, message in enumerate(session.get("messages", []), start=1)
-        if message.get("role") in {"user", "assistant", "error"}
+def truncate_text(value: str, limit: int) -> str:
+    text = (value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + f"\n\n...[已压缩，原文约 {len(text)} 字]"
+
+
+def compact_attachment_line(attachment: dict) -> str:
+    parts = [
+        attachment.get("name", "附件"),
+        attachment.get("type", "unknown"),
+        f"{attachment.get('size', 0)} bytes",
+    ]
+    if attachment.get("text_preview") is not None:
+        parts.append("含文本预览")
+    elif attachment.get("ocr_text"):
+        parts.append("含图片 OCR")
+    elif str(attachment.get("type", "")).startswith("image/"):
+        parts.append("图片未识别到可用 OCR")
+    return " / ".join(str(part) for part in parts if part)
+
+
+def compact_chat_message(index: int, message: dict) -> str:
+    role = prompt_role(message)
+    content = truncate_text(message.get("content") or "", CONTEXT_OLDER_MESSAGE_CHARS)
+    summary = truncate_text(message.get("reasoning_summary") or "", 360)
+    attachments = message.get("attachments") or []
+    lines = [f"## Message {index:02d} - {role}（压缩）", "", content or "(empty)"]
+    if summary:
+        lines.extend(["", f"公开思路摘要：{summary}"])
+    if attachments:
+        rendered = "\n".join(f"- {compact_attachment_line(item)}" for item in attachments)
+        lines.extend(["", "附件摘要：", rendered])
+    return "\n".join(lines)
+
+
+def build_context_sections(messages: list[dict]) -> tuple[list[str], dict]:
+    filtered = [
+        message
+        for message in messages
+        if message.get("role") in {"user", "assistant", "error"} and not message.get("pending")
+    ]
+    recent_count = min(CONTEXT_RECENT_MESSAGES, len(filtered))
+    older = filtered[:-recent_count] if recent_count else filtered
+    recent = filtered[-recent_count:] if recent_count else []
+    sections: list[str] = []
+    if older:
+        sections.append(
+            "## 早期对话压缩记录\n\n"
+            "以下消息为压缩摘要，用于保留长期上下文。最近消息会在后面保留更完整原文。\n\n"
+            + "\n\n---\n\n".join(compact_chat_message(index, message) for index, message in enumerate(older, start=1))
+        )
+    if recent:
+        start_index = len(older) + 1
+        sections.append(
+            "## 最近对话原文\n\n"
+            + "\n\n---\n\n".join(
+                format_chat_message(index, message)
+                for index, message in enumerate(recent, start=start_index)
+            )
+        )
+    meta = {
+        "total_messages": len(filtered),
+        "compressed_messages": len(older),
+        "recent_messages": len(recent),
+    }
+    return sections, meta
+
+
+def fit_context_text(sections: list[str]) -> str:
+    text = "\n\n---\n\n".join(section for section in sections if section.strip()).strip()
+    if len(text) <= CONTEXT_MAX_CHARS:
+        return text
+    return (
+        text[-CONTEXT_MAX_CHARS:].lstrip()
+        + f"\n\n[系统提示：历史上下文过长，已保留最后约 {CONTEXT_MAX_CHARS} 字。]"
     )
+
+
+def build_chat_prompt(session: dict, model: str) -> str:
+    context_sections, context_meta = build_context_sections(session.get("messages", []))
+    history = fit_context_text(context_sections)
     return f"""你正在一个多模型手动聊天界面中。
 
 当前需要回复的模型：{model}
@@ -628,6 +731,8 @@ def build_chat_prompt(session: dict, model: str) -> str:
 
 完整对话历史：
 
+上下文统计：总消息 {context_meta['total_messages']} 条；压缩早期消息 {context_meta['compressed_messages']} 条；完整保留最近消息 {context_meta['recent_messages']} 条。
+
 {history}
 """.strip() + "\n"
 
@@ -643,6 +748,18 @@ def split_assistant_response(raw_text: str) -> tuple[str, str]:
     return summary, answer or text
 
 
+def visible_stream_text(raw_text: str) -> str:
+    text = raw_text or ""
+    answer_match = re.search(r"(?is)<answer>\s*(.*)", text)
+    if answer_match:
+        answer = re.sub(r"(?is)</answer>.*$", "", answer_match.group(1)).strip()
+        return answer or "正在整理回复..."
+    if re.search(r"(?is)<reasoning_summary>", text):
+        return "正在整理回复..."
+    cleaned = re.sub(r"(?is)</?reasoning_summary>|</?answer>", "", text).strip()
+    return cleaned or "正在生成..."
+
+
 class ChatCallStopped(RuntimeError):
     """Raised when the user stops an in-flight chat response."""
 
@@ -654,12 +771,92 @@ def run_model_cancellable(
     output_path: Path,
     task_dir: Path,
     timeout: int,
+    on_delta=None,
+    on_event=None,
+    session: dict | None = None,
 ) -> dict:
+    if config.type == "agent":
+        return run_agent_model_cancellable(
+            chat_id,
+            config,
+            prompt,
+            output_path,
+            task_dir,
+            timeout,
+            on_delta=on_delta,
+            on_event=on_event,
+            session=session,
+        )
     if config.type == "cli":
-        return run_cli_model_cancellable(chat_id, config, prompt, output_path, task_dir, timeout)
+        return run_cli_model_cancellable(chat_id, config, prompt, output_path, task_dir, timeout, on_delta)
     if config.type == "api":
-        return run_api_model_cancellable(chat_id, config, prompt, output_path, timeout)
+        return run_api_model_cancellable(chat_id, config, prompt, output_path, timeout, on_delta)
     raise ModelCallError(f"模型 {config.id} 暂不支持类型：{config.type}")
+
+
+def run_agent_model_cancellable(
+    chat_id: str,
+    config: ModelConfig,
+    prompt: str,
+    output_path: Path,
+    task_dir: Path,
+    timeout: int,
+    on_delta=None,
+    on_event=None,
+    session: dict | None = None,
+) -> dict:
+    if not config.base_model:
+        raise ModelCallError(f"Agent {config.id} 缺少 base_model。")
+    base_config = get_model_config(config.base_model)
+    if not base_config:
+        raise ModelCallError(f"Agent {config.id} 的 base_model 不可用：{config.base_model}")
+    if base_config.type == "agent":
+        raise ModelCallError("Agent 的 base_model 不能是另一个 Agent。")
+
+    with CHAT_LOCK:
+        CHAT_ACTIVE_CALLS[chat_id] = config.id
+
+    agent_session = session or load_chat(chat_id)
+    base_output_path = output_path.with_suffix(output_path.suffix + f".{slugify(config.base_model, 'base')}.tmp")
+
+    def run_base_model(base_prompt: str, base_on_delta=None) -> tuple[str, dict]:
+        metadata = run_model_cancellable(
+            chat_id,
+            base_config,
+            base_prompt,
+            base_output_path,
+            task_dir,
+            timeout,
+            on_delta=base_on_delta,
+            session=agent_session,
+        )
+        if not base_output_path.exists():
+            raise ModelCallError(f"Agent {config.id} 的 base_model 没有生成输出。")
+        return base_output_path.read_text(encoding="utf-8").strip(), metadata
+
+    try:
+        raw_text, metadata = run_native_agent(
+            config,
+            agent_session,
+            prompt,
+            run_base_model,
+            on_delta=on_delta,
+            on_event=on_event,
+        )
+    finally:
+        base_output_path.unlink(missing_ok=True)
+        with CHAT_LOCK:
+            CHAT_ACTIVE_CALLS.pop(chat_id, None)
+
+    with CHAT_LOCK:
+        stopped = chat_id in CHAT_STOP_REQUESTS
+        CHAT_STOP_REQUESTS.discard(chat_id)
+    if stopped:
+        raise ChatCallStopped(f"{config.id} generation stopped")
+    if not raw_text.strip():
+        raise ModelCallError(f"Agent {config.id} 返回为空。")
+    output_path.write_text(raw_text.strip() + "\n", encoding="utf-8")
+    return metadata
 
 
 def run_cli_model_cancellable(
@@ -669,14 +866,15 @@ def run_cli_model_cancellable(
     output_path: Path,
     task_dir: Path,
     timeout: int,
+    on_delta=None,
 ) -> dict:
     command = config.command or config.id
     require_cli(command)
     runtime_model, _source = runtime_model_for_config(config)
     if command == "codex":
-        return run_codex_cli_cancellable(chat_id, runtime_model, prompt, output_path, task_dir, timeout)
+        return run_codex_cli_cancellable(chat_id, runtime_model, prompt, output_path, task_dir, timeout, on_delta)
     if command == "claude":
-        return run_claude_cli_cancellable(chat_id, runtime_model, prompt, output_path, task_dir, timeout, config.tools)
+        return run_claude_cli_cancellable(chat_id, runtime_model, prompt, output_path, task_dir, timeout, config.tools, on_delta)
     raise ModelCallError(f"CLI 模型 {config.id} 暂不支持命令：{command}")
 
 
@@ -687,6 +885,7 @@ def run_codex_cli_cancellable(
     output_path: Path,
     task_dir: Path,
     timeout: int,
+    on_delta=None,
 ) -> dict:
     tmp_output = output_path.with_suffix(output_path.suffix + ".tmp")
     tmp_output.unlink(missing_ok=True)
@@ -694,6 +893,8 @@ def run_codex_cli_cancellable(
         "codex",
         "exec",
     ]
+    if on_delta:
+        cmd.append("--json")
     if runtime_model:
         cmd.extend(["--model", runtime_model])
     cmd.extend(
@@ -709,7 +910,23 @@ def run_codex_cli_cancellable(
             "-",
         ]
     )
-    result = run_process_cancellable(chat_id, "codex", cmd, prompt, task_dir, timeout)
+    streamed = {"seen": False}
+    parser_state: dict = {}
+
+    def handle_line(line: str) -> None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        delta = extract_codex_stream_delta(event, parser_state)
+        if delta:
+            streamed["seen"] = True
+            on_delta(delta)
+
+    if on_delta:
+        result = run_process_streaming(chat_id, "codex", cmd, prompt, task_dir, timeout, handle_line)
+    else:
+        result = run_process_cancellable(chat_id, "codex", cmd, prompt, task_dir, timeout)
     if result.returncode != 0:
         tmp_output.unlink(missing_ok=True)
         raise ModelCallError(format_process_error("codex", result))
@@ -720,6 +937,8 @@ def run_codex_cli_cancellable(
     tmp_output.unlink(missing_ok=True)
     if not output:
         raise ModelCallError("codex 返回为空。")
+    if on_delta and not streamed["seen"]:
+        on_delta(output)
     output_path.write_text(output + "\n", encoding="utf-8")
     return {
         "adapter": "codex_exec",
@@ -737,29 +956,51 @@ def run_claude_cli_cancellable(
     task_dir: Path,
     timeout: int,
     tools: list[str] | None = None,
+    on_delta=None,
 ) -> dict:
     cmd = [
         "claude",
         "-p",
         "--output-format",
-        "text",
+        "stream-json" if on_delta else "text",
         "--no-session-persistence",
         "--permission-mode",
         "dontAsk",
     ]
+    if on_delta:
+        cmd.append("--include-partial-messages")
     if tools:
         cmd.append(f"--allowedTools={','.join(tools)}")
     if runtime_model:
         cmd.extend(["--model", runtime_model])
-    result = run_process_cancellable(chat_id, "claude", cmd, prompt, task_dir, timeout)
+    streamed = {"seen": False}
+    parser_state: dict = {}
+
+    def handle_line(line: str) -> None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        extract_claude_stream_result(event, parser_state)
+        delta = extract_claude_stream_delta(event, parser_state)
+        if delta:
+            streamed["seen"] = True
+            on_delta(delta)
+
+    if on_delta:
+        result = run_process_streaming(chat_id, "claude", cmd, prompt, task_dir, timeout, handle_line)
+    else:
+        result = run_process_cancellable(chat_id, "claude", cmd, prompt, task_dir, timeout)
     if result.returncode != 0:
         raise ModelCallError(format_process_error("claude", result))
-    output = result.stdout.strip()
+    output = (parser_state.get("result") or parser_state.get("claude_message") or result.stdout).strip()
     if not output:
         raise ModelCallError("claude 返回为空。")
+    if on_delta and not streamed["seen"]:
+        on_delta(output)
     output_path.write_text(output + "\n", encoding="utf-8")
     return {
-        "adapter": "claude_print",
+        "adapter": "claude_stream_json" if on_delta else "claude_print",
         "command": printable_command(cmd),
         "stdout_tail": tail_text(result.stdout),
         "stderr_tail": tail_text(result.stderr),
@@ -772,6 +1013,7 @@ def run_api_model_cancellable(
     prompt: str,
     output_path: Path,
     timeout: int,
+    on_delta=None,
 ) -> dict:
     with CHAT_LOCK:
         CHAT_ACTIVE_CALLS[chat_id] = config.id
@@ -788,6 +1030,8 @@ def run_api_model_cancellable(
         raise ChatCallStopped(f"{config.id} generation stopped")
     if not output.strip():
         raise ModelCallError(f"{config.id} 返回为空。")
+    if on_delta:
+        on_delta(output.strip())
     output_path.write_text(output.strip() + "\n", encoding="utf-8")
     runtime_model, runtime_model_source = runtime_model_for_config(config)
     metadata.update(
@@ -835,6 +1079,184 @@ def run_process_cancellable(
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
 
 
+def run_process_streaming(
+    chat_id: str,
+    name: str,
+    cmd: list[str],
+    prompt: str,
+    cwd: Path,
+    timeout: int,
+    on_stdout_line,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=1,
+    )
+    output_queue: queue.Queue[tuple[str, str | None]] = queue.Queue()
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+
+    def read_pipe(pipe, source: str) -> None:
+        try:
+            for line in pipe:
+                output_queue.put((source, line))
+        finally:
+            output_queue.put((source, None))
+
+    with CHAT_LOCK:
+        CHAT_PROCESSES[chat_id] = proc
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    stdout_thread = threading.Thread(target=read_pipe, args=(proc.stdout, "stdout"), daemon=True)
+    stderr_thread = threading.Thread(target=read_pipe, args=(proc.stderr, "stderr"), daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+        started = time.monotonic()
+        stdout_open = True
+        stderr_open = True
+        while stdout_open or stderr_open or proc.poll() is None:
+            if time.monotonic() - started > timeout:
+                terminate_process(proc)
+                raise subprocess.TimeoutExpired(cmd, timeout, output="".join(stdout_parts), stderr="".join(stderr_parts))
+            with CHAT_LOCK:
+                stopped = chat_id in CHAT_STOP_REQUESTS
+                if stopped:
+                    CHAT_STOP_REQUESTS.discard(chat_id)
+            if stopped:
+                terminate_process(proc)
+                raise ChatCallStopped(f"{name} generation stopped")
+
+            try:
+                source, line = output_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if line is None:
+                if source == "stdout":
+                    stdout_open = False
+                else:
+                    stderr_open = False
+                continue
+            if source == "stdout":
+                stdout_parts.append(line)
+                on_stdout_line(line)
+            else:
+                stderr_parts.append(line)
+    finally:
+        with CHAT_LOCK:
+            CHAT_PROCESSES.pop(chat_id, None)
+
+    with CHAT_LOCK:
+        stopped = chat_id in CHAT_STOP_REQUESTS
+        CHAT_STOP_REQUESTS.discard(chat_id)
+    if stopped:
+        raise ChatCallStopped(f"{name} generation stopped")
+
+    returncode = proc.wait(timeout=1)
+    return subprocess.CompletedProcess(cmd, returncode, "".join(stdout_parts), "".join(stderr_parts))
+
+
+def text_from_stream_value(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            text = text_from_stream_value(item)
+            if text:
+                parts.append(text)
+        return "".join(parts)
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        if isinstance(value.get("content"), (str, list, dict)):
+            return text_from_stream_value(value["content"])
+        if isinstance(value.get("message"), str):
+            return value["message"]
+    return ""
+
+
+def delta_from_full_text(state: dict, key: str, text: str) -> str:
+    if not text:
+        return ""
+    previous = state.get(key, "")
+    state[key] = text
+    if previous and text.startswith(previous):
+        return text[len(previous):]
+    if text == previous:
+        return ""
+    return text
+
+
+def extract_claude_stream_delta(event: dict, state: dict) -> str:
+    event_type = str(event.get("type") or "")
+    if event_type == "content_block_delta":
+        delta = event.get("delta") or {}
+        if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+            return delta["text"]
+    if event_type == "assistant" and isinstance(event.get("message"), dict):
+        message = event["message"]
+        text = text_from_stream_value(message.get("content"))
+        return delta_from_full_text(state, "claude_message", text)
+    if event_type == "message_delta" and isinstance(event.get("delta"), dict):
+        return text_from_stream_value(event["delta"])
+    return ""
+
+
+def extract_claude_stream_result(event: dict, state: dict) -> None:
+    if event.get("type") == "result" and isinstance(event.get("result"), str):
+        state["result"] = event["result"]
+
+
+def extract_codex_stream_delta(event: dict, state: dict) -> str:
+    event_type = str(event.get("type") or event.get("event") or "")
+    lower_type = event_type.lower()
+
+    if "delta" in lower_type:
+        for key in ("delta", "text", "content", "message"):
+            text = text_from_stream_value(event.get(key))
+            if text:
+                return text
+        item = event.get("item")
+        if isinstance(item, dict):
+            text = text_from_stream_value(item.get("delta") or item.get("text") or item.get("content"))
+            if text:
+                return text
+
+    if "assistant" in lower_type or "agent_message" in lower_type:
+        for key in ("text", "content", "message"):
+            text = text_from_stream_value(event.get(key))
+            if text:
+                return delta_from_full_text(state, "codex_message", text)
+
+    item = event.get("item")
+    if isinstance(item, dict):
+        item_type = str(item.get("type") or item.get("role") or "").lower()
+        if "assistant" in item_type or "agent_message" in item_type:
+            text = text_from_stream_value(item.get("text") or item.get("content") or item.get("message"))
+            if text:
+                return delta_from_full_text(state, "codex_item", text)
+
+    msg = event.get("msg")
+    if isinstance(msg, dict):
+        msg_type = str(msg.get("type") or msg.get("role") or "").lower()
+        if "assistant" in msg_type or "agent_message" in msg_type:
+            text = text_from_stream_value(msg.get("text") or msg.get("content") or msg.get("message"))
+            if text:
+                return delta_from_full_text(state, "codex_msg", text)
+
+    return ""
+
+
 def terminate_process(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -866,20 +1288,58 @@ def stop_chat_message(chat_id: str) -> dict:
         session = load_chat(chat_id)
         session["status"] = "idle"
         stopped_model = session.pop("active_model", "")
-        if not active:
+        if active:
+            append_or_replace_pending(
+                session,
+                new_message("status", f"已停止 {stopped_model or '当前模型'} 的当前回复。", stopped_model),
+            )
+        else:
             status_message = new_message("status", "当前没有正在运行的回复，已恢复为空闲状态。", stopped_model)
             session["messages"].append(status_message)
+        session["updated_at"] = current_iso()
         save_chat(session)
         return public_chat(session)
 
 
-def send_chat_message(
+def replace_pending_message(session: dict, replacement: dict) -> bool:
+    messages = session.get("messages") or []
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("pending"):
+            messages[index] = replacement
+            return True
+    return False
+
+
+def append_or_replace_pending(session: dict, replacement: dict) -> None:
+    if not replace_pending_message(session, replacement):
+        session.setdefault("messages", []).append(replacement)
+
+
+def update_pending_message_content(session: dict, content: str) -> bool:
+    messages = session.get("messages") or []
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("pending"):
+            messages[index]["content"] = content or "正在生成..."
+            return True
+    return False
+
+
+def update_pending_message_agent_events(session: dict, events: list[dict]) -> bool:
+    messages = session.get("messages") or []
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("pending"):
+            messages[index]["agent_events"] = events
+            return True
+    return False
+
+
+def prepare_chat_message(
     chat_id: str,
     content: str,
     model: str,
     timeout: int = 900,
     attachments: list[dict] | None = None,
-) -> dict:
+) -> tuple[dict, dict]:
     content = content.strip()
     model = (model or "").strip() or "codex"
     attachments = attachments or []
@@ -903,37 +1363,81 @@ def send_chat_message(
         session["messages"].append(user_message)
         if len(session["messages"]) == 1:
             session["title"] = title_from_message(content) if content else saved_attachments[0]["name"]
+        pending_message = new_message("assistant", "正在生成...", model)
+        pending_message["pending"] = True
+        session["messages"].append(pending_message)
         session["status"] = "running"
         session["active_model"] = model
+        session["active_started_at"] = current_iso()
         session["updated_at"] = current_iso()
         save_chat(session)
 
     prompt = build_chat_prompt(session, f"{config.label} ({config.id})")
     response_path = (
         chat_session_dir(chat_id)
-        / f"turn-{len(session['messages']) + 1:03d}-{slugify(model, 'model')}.response.md"
+        / f"turn-{len(session['messages']):03d}-{slugify(model, 'model')}.response.md"
     )
+    call = {
+        "chat_id": chat_id,
+        "model": model,
+        "config": config,
+        "prompt": prompt,
+        "session": session,
+        "response_path": response_path,
+        "timeout": timeout,
+    }
+    return public_chat(session), call
 
+
+def run_chat_turn(call: dict) -> None:
+    chat_id = call["chat_id"]
+    model = call["model"]
+    config = call["config"]
+    response_path = call["response_path"]
     try:
-        metadata = run_model_cancellable(chat_id, config, prompt, response_path, chat_session_dir(chat_id), timeout)
+        metadata = run_model_cancellable(
+            chat_id,
+            config,
+            call["prompt"],
+            response_path,
+            chat_session_dir(chat_id),
+            call["timeout"],
+            session=call.get("session"),
+        )
         response_text = response_path.read_text(encoding="utf-8").strip()
     except ChatCallStopped:
         with CHAT_LOCK:
             stopped_session = load_chat(chat_id)
-            stopped_session["messages"].append(new_message("status", f"已停止 {model} 的当前回复。", model))
+            append_or_replace_pending(stopped_session, new_message("status", f"已停止 {model} 的当前回复。", model))
             stopped_session["status"] = "idle"
             stopped_session.pop("active_model", None)
+            stopped_session.pop("active_started_at", None)
             stopped_session["updated_at"] = current_iso()
             save_chat(stopped_session)
-            return public_chat(stopped_session)
+            return
     except (ModelCallError, subprocess.TimeoutExpired) as exc:
         with CHAT_LOCK:
             failed_session = load_chat(chat_id)
-            failed_session["messages"].append(new_message("error", f"{model} 调用失败：{exc}", model))
+            append_or_replace_pending(failed_session, new_message("error", f"{model} 调用失败：{exc}", model))
             failed_session["status"] = "idle"
+            failed_session.pop("active_model", None)
+            failed_session.pop("active_started_at", None)
             failed_session["updated_at"] = current_iso()
             save_chat(failed_session)
-        raise ValueError(f"{model} call failed: {exc}") from exc
+        return
+    except Exception as exc:
+        with CHAT_LOCK:
+            failed_session = load_chat(chat_id)
+            append_or_replace_pending(
+                failed_session,
+                new_message("error", f"{model} 调用失败：未预期错误：{exc}", model),
+            )
+            failed_session["status"] = "idle"
+            failed_session.pop("active_model", None)
+            failed_session.pop("active_started_at", None)
+            failed_session["updated_at"] = current_iso()
+            save_chat(failed_session)
+        return
 
     with CHAT_LOCK:
         finished_session = load_chat(chat_id)
@@ -942,13 +1446,138 @@ def send_chat_message(
         if reasoning_summary:
             assistant_message["reasoning_summary"] = reasoning_summary
             assistant_message["raw_content"] = response_text
+        agent_events = metadata.get("agent_events") or metadata.get("events") or []
+        if agent_events:
+            assistant_message["agent_events"] = agent_events
         assistant_message["source"] = metadata
-        finished_session["messages"].append(assistant_message)
+        append_or_replace_pending(finished_session, assistant_message)
         finished_session["status"] = "idle"
         finished_session.pop("active_model", None)
+        finished_session.pop("active_started_at", None)
         finished_session["updated_at"] = current_iso()
         save_chat(finished_session)
-        return public_chat(finished_session)
+
+
+def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict]:
+    chat_id = call["chat_id"]
+    model = call["model"]
+    config = call["config"]
+    response_path = call["response_path"]
+    stream_state = {
+        "raw": "",
+        "agent_events": [],
+        "last_saved_at": 0.0,
+        "last_event_saved_at": 0.0,
+    }
+
+    def handle_delta(delta: str) -> None:
+        if not delta:
+            return
+        stream_state["raw"] += delta
+        on_delta(delta, stream_state["raw"])
+        now = time.monotonic()
+        if now - stream_state["last_saved_at"] < 0.4:
+            return
+        stream_state["last_saved_at"] = now
+        with CHAT_LOCK:
+            session = load_chat(chat_id)
+            if update_pending_message_content(session, visible_stream_text(stream_state["raw"])):
+                session["updated_at"] = current_iso()
+                save_chat(session)
+
+    def handle_agent_event(event_type: str, data: dict) -> None:
+        event = {"type": event_type, **(data or {})}
+        stream_state["agent_events"].append(event)
+        if on_event:
+            on_event(event_type, data)
+        now = time.monotonic()
+        if now - stream_state["last_event_saved_at"] < 0.2:
+            return
+        stream_state["last_event_saved_at"] = now
+        with CHAT_LOCK:
+            session = load_chat(chat_id)
+            if update_pending_message_agent_events(session, stream_state["agent_events"]):
+                session["updated_at"] = current_iso()
+                save_chat(session)
+
+    try:
+        metadata = run_model_cancellable(
+            chat_id,
+            config,
+            call["prompt"],
+            response_path,
+            chat_session_dir(chat_id),
+            call["timeout"],
+            on_delta=handle_delta,
+            on_event=handle_agent_event,
+            session=call.get("session"),
+        )
+        response_text = response_path.read_text(encoding="utf-8").strip()
+    except ChatCallStopped:
+        with CHAT_LOCK:
+            stopped_session = load_chat(chat_id)
+            append_or_replace_pending(stopped_session, new_message("status", f"已停止 {model} 的当前回复。", model))
+            stopped_session["status"] = "idle"
+            stopped_session.pop("active_model", None)
+            stopped_session.pop("active_started_at", None)
+            stopped_session["updated_at"] = current_iso()
+            save_chat(stopped_session)
+            return "stopped", public_chat(stopped_session)
+    except (ModelCallError, subprocess.TimeoutExpired) as exc:
+        with CHAT_LOCK:
+            failed_session = load_chat(chat_id)
+            append_or_replace_pending(failed_session, new_message("error", f"{model} 调用失败：{exc}", model))
+            failed_session["status"] = "idle"
+            failed_session.pop("active_model", None)
+            failed_session.pop("active_started_at", None)
+            failed_session["updated_at"] = current_iso()
+            save_chat(failed_session)
+            return "error", public_chat(failed_session)
+    except Exception as exc:
+        with CHAT_LOCK:
+            failed_session = load_chat(chat_id)
+            append_or_replace_pending(
+                failed_session,
+                new_message("error", f"{model} 调用失败：未预期错误：{exc}", model),
+            )
+            failed_session["status"] = "idle"
+            failed_session.pop("active_model", None)
+            failed_session.pop("active_started_at", None)
+            failed_session["updated_at"] = current_iso()
+            save_chat(failed_session)
+            return "error", public_chat(failed_session)
+
+    with CHAT_LOCK:
+        finished_session = load_chat(chat_id)
+        reasoning_summary, answer_text = split_assistant_response(response_text)
+        assistant_message = new_message("assistant", answer_text, model)
+        if reasoning_summary:
+            assistant_message["reasoning_summary"] = reasoning_summary
+            assistant_message["raw_content"] = response_text
+        agent_events = metadata.get("agent_events") or metadata.get("events") or stream_state["agent_events"]
+        if agent_events:
+            assistant_message["agent_events"] = agent_events
+        assistant_message["source"] = metadata
+        append_or_replace_pending(finished_session, assistant_message)
+        finished_session["status"] = "idle"
+        finished_session.pop("active_model", None)
+        finished_session.pop("active_started_at", None)
+        finished_session["updated_at"] = current_iso()
+        save_chat(finished_session)
+        return "done", public_chat(finished_session)
+
+
+def start_chat_message(
+    chat_id: str,
+    content: str,
+    model: str,
+    timeout: int = 900,
+    attachments: list[dict] | None = None,
+) -> dict:
+    session, call = prepare_chat_message(chat_id, content, model, timeout, attachments)
+    thread = threading.Thread(target=run_chat_turn, args=(call,), daemon=True)
+    thread.start()
+    return session
 
 
 class DebateDeskHandler(BaseHTTPRequestHandler):
@@ -1035,12 +1664,24 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
                 with CHAT_LOCK:
                     session = public_chat(create_chat_session(payload.get("title") or "new chat"))
                 return json_response(self, session, HTTPStatus.CREATED)
+            if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/message/stream"):
+                payload = read_body(self)
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 6:
+                    return json_response(self, {"error": "invalid chat path"}, HTTPStatus.NOT_FOUND)
+                return self.stream_chat_message(
+                    chat_id=parts[3],
+                    content=payload.get("content") or "",
+                    model=payload.get("model") or "codex",
+                    timeout=int(payload.get("timeout") or 900),
+                    attachments=payload.get("attachments") or [],
+                )
             if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/message"):
                 payload = read_body(self)
                 parts = parsed.path.strip("/").split("/")
                 if len(parts) != 5:
                     return json_response(self, {"error": "invalid chat path"}, HTTPStatus.NOT_FOUND)
-                session = send_chat_message(
+                session = start_chat_message(
                     chat_id=parts[3],
                     content=payload.get("content") or "",
                     model=payload.get("model") or "codex",
@@ -1057,6 +1698,10 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/config/models":
                 payload = read_body(self)
                 config = save_api_model(payload)
+                return json_response(self, config)
+            if parsed.path == "/api/config/agents":
+                payload = read_body(self)
+                config = save_agent_model(payload)
                 return json_response(self, config)
             if parsed.path == "/api/run":
                 job = start_job(read_body(self))
@@ -1075,6 +1720,53 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             return json_response(self, {"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         return text_response(self, "Not found", HTTPStatus.NOT_FOUND)
+
+    def stream_chat_message(
+        self,
+        chat_id: str,
+        content: str,
+        model: str,
+        timeout: int,
+        attachments: list[dict],
+    ) -> None:
+        session, call = prepare_chat_message(chat_id, content, model, timeout, attachments)
+        start_sse_response(self)
+        connected = {"ok": sse_send(self, "session", {"session": session})}
+
+        def send_delta(delta: str, raw_content: str) -> None:
+            if not connected["ok"]:
+                with CHAT_LOCK:
+                    CHAT_STOP_REQUESTS.add(chat_id)
+                return
+            if not delta and not raw_content:
+                return
+            connected["ok"] = sse_send(
+                self,
+                "delta",
+                {
+                    "delta": delta,
+                    "content": visible_stream_text(raw_content),
+                },
+            )
+            if not connected["ok"]:
+                with CHAT_LOCK:
+                    CHAT_STOP_REQUESTS.add(chat_id)
+
+        def send_agent_event(event_type: str, data: dict) -> None:
+            if not connected["ok"]:
+                with CHAT_LOCK:
+                    CHAT_STOP_REQUESTS.add(chat_id)
+                return
+            connected["ok"] = sse_send(self, event_type, data)
+            if not connected["ok"]:
+                with CHAT_LOCK:
+                    CHAT_STOP_REQUESTS.add(chat_id)
+
+        event, final_session = run_chat_turn_stream(call, send_delta, send_agent_event)
+        if connected["ok"]:
+            sse_send(self, event, {"session": final_session})
+        self.close_connection = True
+        return None
 
     def serve_static(self, filename: str) -> None:
         path = (WEB_DIR / filename).resolve()

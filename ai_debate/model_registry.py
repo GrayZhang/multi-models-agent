@@ -23,6 +23,15 @@ LOCAL_MODELS_PATH = CONFIG_DIR / "models.local.toml"
 LOCAL_ENV_PATH = PROJECT_ROOT / ".env.local"
 LOCAL_ENV_FILES = [PROJECT_ROOT / ".env.local", PROJECT_ROOT / ".env"]
 API_PROVIDERS = {"openai", "anthropic", "openai-compatible"}
+STANDARD_CAPABILITIES = {
+    "text": "文本",
+    "vision": "图片",
+    "files": "文件",
+    "file_read": "文件读取",
+    "web_search": "联网搜索",
+    "web_fetch": "网页抓取",
+    "streaming": "流式",
+}
 
 
 @dataclass
@@ -41,6 +50,10 @@ class ModelConfig:
     timeout: int = 120
     capabilities: list[str] = field(default_factory=list)
     tools: list[str] = field(default_factory=list)
+    base_model: str = ""
+    runtime: str = ""
+    approval_required: list[str] = field(default_factory=list)
+    max_steps: int = 6
     source: str = "built-in"
 
 
@@ -79,7 +92,7 @@ def built_in_models() -> dict[str, ModelConfig]:
             type="cli",
             command="codex",
             model="auto",
-            capabilities=["text", "files"],
+            capabilities=["text", "files", "file_read", "streaming"],
         ),
         "claude": ModelConfig(
             id="claude",
@@ -87,7 +100,7 @@ def built_in_models() -> dict[str, ModelConfig]:
             type="cli",
             command="claude",
             model=DEFAULT_CLAUDE_MODEL,
-            capabilities=["text", "files", "web_search", "web_fetch"],
+            capabilities=["text", "files", "file_read", "web_search", "web_fetch", "streaming"],
             tools=["WebSearch", "WebFetch"],
         ),
     }
@@ -134,8 +147,12 @@ def load_model_configs(include_disabled: bool = False) -> list[ModelConfig]:
                 endpoint=str(updates.get("endpoint", base.endpoint)),
                 max_tokens=int(updates.get("max_tokens", base.max_tokens) or base.max_tokens),
                 timeout=int(updates.get("timeout", base.timeout) or base.timeout),
-                capabilities=list(updates.get("capabilities", base.capabilities) or []),
+                capabilities=normalize_capabilities(updates.get("capabilities", base.capabilities)),
                 tools=list(updates.get("tools", base.tools) or []),
+                base_model=str(updates.get("base_model", base.base_model)),
+                runtime=str(updates.get("runtime", base.runtime)),
+                approval_required=list(updates.get("approval_required", base.approval_required) or []),
+                max_steps=int(updates.get("max_steps", base.max_steps) or base.max_steps),
                 source=config_source_label(path),
             )
             models[model_id] = config
@@ -220,6 +237,8 @@ def claude_settings_model() -> str:
 
 def runtime_model_for_config(config: ModelConfig, env: dict[str, str] | None = None) -> tuple[str, str]:
     env = env or load_local_env()
+    if config.type == "agent":
+        return clean_model_name(config.base_model) or config.base_model, config.source
     if config.type == "api":
         return clean_model_name(config.model), config.source
 
@@ -285,12 +304,17 @@ def model_status(config: ModelConfig, smoke: bool = False) -> dict[str, Any]:
         status.update(api_model_status(config, env, smoke))
         return status
 
+    if config.type == "agent":
+        status.update(agent_model_status(config, smoke))
+        return status
+
     status.update({"online": False, "ready": False, "status": "offline", "detail": f"unknown type: {config.type}"})
     return status
 
 
 def base_status(config: ModelConfig) -> dict[str, Any]:
     runtime_model, runtime_model_source = runtime_model_for_config(config)
+    capabilities = normalize_capabilities(config.capabilities)
     return {
         "id": config.id,
         "model": config.id,
@@ -305,7 +329,13 @@ def base_status(config: ModelConfig) -> dict[str, Any]:
         "detail": "",
         "runtime_model": runtime_model,
         "runtime_model_source": runtime_model_source,
-        "capabilities": config.capabilities,
+        "capabilities": capabilities,
+        "capability_labels": [STANDARD_CAPABILITIES[item] for item in capabilities],
+        "tools": config.tools,
+        "base_model": config.base_model,
+        "runtime": config.runtime,
+        "approval_required": config.approval_required,
+        "max_steps": config.max_steps,
         "source": config.source,
         "checked_at": current_iso(),
     }
@@ -410,6 +440,59 @@ def api_model_status(config: ModelConfig, env: dict[str, str], smoke: bool) -> d
     return result
 
 
+def agent_model_status(config: ModelConfig, smoke: bool) -> dict[str, Any]:
+    base_model = str(config.base_model or "").strip()
+    if not base_model:
+        return {
+            "configured": False,
+            "online": False,
+            "ready": False,
+            "status": "unconfigured",
+            "detail": "missing base_model",
+        }
+
+    base_config = None
+    for candidate in load_model_configs(include_disabled=False):
+        if candidate.id == base_model:
+            base_config = candidate
+            break
+    if not base_config:
+        return {
+            "configured": False,
+            "online": False,
+            "ready": False,
+            "status": "unconfigured",
+            "detail": f"base model not ready or not configured: {base_model}",
+        }
+    if base_config.type == "agent":
+        return {
+            "configured": False,
+            "online": False,
+            "ready": False,
+            "status": "unconfigured",
+            "detail": "agent base_model cannot be another agent",
+        }
+
+    base_status_result = model_status(base_config, smoke=False)
+    ready = bool(base_status_result.get("ready") or base_status_result.get("online"))
+    runtime_model = base_status_result.get("runtime_model") or base_model
+    return {
+        "configured": ready,
+        "online": ready,
+        "ready": ready,
+        "status": "online" if ready else "offline",
+        "detail": (
+            f"base model {base_config.label} ready"
+            if ready
+            else f"base model {base_config.label} unavailable: {base_status_result.get('detail') or 'unknown'}"
+        ),
+        "runtime_model": f"{config.label} via {runtime_model}",
+        "runtime_model_source": f"base model: {base_model}",
+        "base_status": base_status_result,
+        "smoke": smoke,
+    }
+
+
 def default_api_key_env(provider: str) -> str:
     provider = provider.lower()
     if provider == "openai":
@@ -505,6 +588,10 @@ def model_config_payload() -> dict[str, Any]:
             {"id": "anthropic", "label": "Anthropic Messages API"},
             {"id": "openai-compatible", "label": "OpenAI-compatible API"},
         ],
+        "capability_options": [
+            {"id": key, "label": value}
+            for key, value in STANDARD_CAPABILITIES.items()
+        ],
         "models": [public_model_config(config, env) for config in configs],
     }
 
@@ -525,8 +612,16 @@ def public_model_config(config: ModelConfig, env: dict[str, str]) -> dict[str, A
         "endpoint": config.endpoint,
         "max_tokens": config.max_tokens,
         "timeout": config.timeout,
-        "capabilities": config.capabilities,
+        "capabilities": normalize_capabilities(config.capabilities),
+        "capability_options": [
+            {"id": key, "label": value}
+            for key, value in STANDARD_CAPABILITIES.items()
+        ],
         "tools": config.tools,
+        "base_model": config.base_model,
+        "runtime": config.runtime,
+        "approval_required": config.approval_required,
+        "max_steps": config.max_steps,
         "source": config.source,
         "editable": config.source == "config/models.local.toml" or config.type == "api",
     }
@@ -555,7 +650,7 @@ def save_api_model(payload: dict[str, Any]) -> dict[str, Any]:
         "label": label,
         "model": model_name,
         "api_key_env": api_key_env,
-        "capabilities": list(payload.get("capabilities") or ["text"]),
+        "capabilities": normalize_capabilities(payload.get("capabilities") or ["text"]),
         "max_tokens": int(payload.get("max_tokens") or 4096),
         "timeout": int(payload.get("timeout") or 120),
     }
@@ -576,6 +671,79 @@ def save_api_model(payload: dict[str, Any]) -> dict[str, Any]:
     return model_config_payload()
 
 
+def save_agent_model(payload: dict[str, Any]) -> dict[str, Any]:
+    model_id = validate_model_id(payload.get("id"))
+    label = str(payload.get("label") or model_id).strip()[:80]
+    base_model = validate_base_model(payload.get("base_model"), model_id)
+    tools = normalize_tools(payload.get("tools"))
+    approval_required = normalize_tool_names(payload.get("approval_required"))
+    max_steps = bounded_int(payload.get("max_steps"), default=6, minimum=1, maximum=12)
+    timeout = bounded_int(payload.get("timeout"), default=900, minimum=30, maximum=3600)
+
+    section = {
+        "enabled": bool(payload.get("enabled", True)),
+        "type": "agent",
+        "label": label,
+        "base_model": base_model,
+        "runtime": "native",
+        "capabilities": normalize_capabilities(payload.get("capabilities") or ["text", "files", "file_read", "streaming"]),
+        "tools": tools,
+        "approval_required": approval_required,
+        "max_steps": max_steps,
+        "timeout": timeout,
+    }
+
+    data = load_local_models_data()
+    models = data.setdefault("models", {})
+    if not isinstance(models, dict):
+        models = {}
+        data["models"] = models
+    models[model_id] = section
+    write_local_models_data(data)
+    return model_config_payload()
+
+
+def validate_base_model(value: object, agent_id: str) -> str:
+    base_model = str(value or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{2,80}", base_model):
+        raise ValueError("base_model is required")
+    if base_model == agent_id:
+        raise ValueError("agent cannot use itself as base_model")
+    candidates = {config.id: config for config in load_model_configs(include_disabled=True)}
+    config = candidates.get(base_model)
+    if not config:
+        raise ValueError(f"base model not configured: {base_model}")
+    if config.type == "agent":
+        raise ValueError("base_model cannot be another agent")
+    return base_model
+
+
+def normalize_tools(value: object) -> list[str]:
+    allowed = {"app.get_state", "models.status", "project.search", "project.read", "chat.summarize"}
+    result = [item for item in normalize_tool_names(value) if item in allowed]
+    return result or ["app.get_state", "models.status", "project.search", "chat.summarize"]
+
+
+def normalize_tool_names(value: object) -> list[str]:
+    raw = value if isinstance(value, list) else [value]
+    result: list[str] = []
+    for item in raw:
+        tool = str(item or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{2,120}", tool):
+            continue
+        if tool not in result:
+            result.append(tool)
+    return result
+
+
+def bounded_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value or default)
+    except (TypeError, ValueError):
+        number = default
+    return max(minimum, min(maximum, number))
+
+
 def validate_model_id(value: object) -> str:
     model_id = str(value or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9._-]{2,80}", model_id):
@@ -590,6 +758,18 @@ def validate_env_name(value: object) -> str:
     if not re.fullmatch(r"[A-Z_][A-Z0-9_]{1,120}", name):
         raise ValueError("api key env name must be uppercase letters, numbers, and underscores")
     return name
+
+
+def normalize_capabilities(value: object) -> list[str]:
+    raw = value if isinstance(value, list) else [value]
+    result: list[str] = []
+    for item in raw:
+        capability = str(item or "").strip().lower().replace("-", "_")
+        if capability not in STANDARD_CAPABILITIES:
+            continue
+        if capability not in result:
+            result.append(capability)
+    return result or ["text"]
 
 
 def generated_api_key_env(model_id: str) -> str:
@@ -629,6 +809,11 @@ def write_local_models_data(data: dict[str, Any]) -> None:
             "base_url",
             "endpoint",
             "capabilities",
+            "base_model",
+            "runtime",
+            "tools",
+            "approval_required",
+            "max_steps",
             "max_tokens",
             "timeout",
         ):

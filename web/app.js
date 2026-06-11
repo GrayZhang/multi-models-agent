@@ -1,10 +1,13 @@
 const state = {
+  view: "chat",
   sessions: [],
   session: null,
   sending: false,
   attachments: [],
   statusLoaded: false,
   statusTimer: null,
+  chatPollTimer: null,
+  streamAbortController: null,
   models: [],
   modelStatuses: {},
   modelConfig: null,
@@ -13,8 +16,17 @@ const state = {
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
 
 const el = {
+  chatNavButton: document.getElementById("chatNavButton"),
+  agentsNavButton: document.getElementById("agentsNavButton"),
+  modelsNavButton: document.getElementById("modelsNavButton"),
+  chatView: document.getElementById("chatView"),
+  agentsView: document.getElementById("agentsView"),
+  modelsView: document.getElementById("modelsView"),
+  sidebarListTitle: document.getElementById("sidebarListTitle"),
   newChatButton: document.getElementById("newChatButton"),
   sessionList: document.getElementById("sessionList"),
+  agentSidebarList: document.getElementById("agentSidebarList"),
+  modelSidebarList: document.getElementById("modelSidebarList"),
   chatTitle: document.getElementById("chatTitle"),
   messageList: document.getElementById("messageList"),
   modelSelect: document.getElementById("modelSelect"),
@@ -22,46 +34,50 @@ const el = {
   modelStatusList: document.getElementById("modelStatusList"),
   refreshStatusButton: document.getElementById("refreshStatusButton"),
   modelSettingsButton: document.getElementById("modelSettingsButton"),
-  modelSettingsModal: document.getElementById("modelSettingsModal"),
-  closeModelSettingsButton: document.getElementById("closeModelSettingsButton"),
-  settingsModelList: document.getElementById("settingsModelList"),
-  settingsRefreshButton: document.getElementById("settingsRefreshButton"),
-  settingsSmokeButton: document.getElementById("settingsSmokeButton"),
-  settingsStatusText: document.getElementById("settingsStatusText"),
-  apiModelForm: document.getElementById("apiModelForm"),
-  providerInput: document.getElementById("providerInput"),
-  modelIdInput: document.getElementById("modelIdInput"),
-  modelLabelInput: document.getElementById("modelLabelInput"),
-  runtimeModelInput: document.getElementById("runtimeModelInput"),
-  apiKeyInput: document.getElementById("apiKeyInput"),
-  apiKeyEnvInput: document.getElementById("apiKeyEnvInput"),
-  baseUrlField: document.getElementById("baseUrlField"),
-  baseUrlInput: document.getElementById("baseUrlInput"),
-  modelEnabledInput: document.getElementById("modelEnabledInput"),
-  resetApiModelFormButton: document.getElementById("resetApiModelFormButton"),
   fileInput: document.getElementById("fileInput"),
   attachButton: document.getElementById("attachButton"),
   attachmentTray: document.getElementById("attachmentTray"),
   messageInput: document.getElementById("messageInput"),
   sendButton: document.getElementById("sendButton"),
   stopButton: document.getElementById("stopButton"),
+  newAgentButton: document.getElementById("newAgentButton"),
+  agentList: document.getElementById("agentList"),
+  agentForm: document.getElementById("agentForm"),
+  agentIdInput: document.getElementById("agentIdInput"),
+  agentLabelInput: document.getElementById("agentLabelInput"),
+  agentBaseModelInput: document.getElementById("agentBaseModelInput"),
+  agentMaxStepsInput: document.getElementById("agentMaxStepsInput"),
+  agentEnabledInput: document.getElementById("agentEnabledInput"),
+  agentToolInputs: document.getElementById("agentToolInputs"),
+  resetAgentFormButton: document.getElementById("resetAgentFormButton"),
+  agentStatusText: document.getElementById("agentStatusText"),
+  modelsRefreshButton: document.getElementById("modelsRefreshButton"),
+  modelsSmokeButton: document.getElementById("modelsSmokeButton"),
+  modelsPageList: document.getElementById("modelsPageList"),
+  modelsPageStatusText: document.getElementById("modelsPageStatusText"),
+  modelsPageApiForm: document.getElementById("modelsPageApiForm"),
+  modelsPageProviderInput: document.getElementById("modelsPageProviderInput"),
+  modelsPageModelIdInput: document.getElementById("modelsPageModelIdInput"),
+  modelsPageModelLabelInput: document.getElementById("modelsPageModelLabelInput"),
+  modelsPageRuntimeModelInput: document.getElementById("modelsPageRuntimeModelInput"),
+  modelsPageApiKeyInput: document.getElementById("modelsPageApiKeyInput"),
+  modelsPageApiKeyEnvInput: document.getElementById("modelsPageApiKeyEnvInput"),
+  modelsPageBaseUrlField: document.getElementById("modelsPageBaseUrlField"),
+  modelsPageBaseUrlInput: document.getElementById("modelsPageBaseUrlInput"),
+  modelsPageModelEnabledInput: document.getElementById("modelsPageModelEnabledInput"),
+  modelsPageCapabilityInputs: document.getElementById("modelsPageCapabilityInputs"),
+  modelsPageResetApiModelFormButton: document.getElementById("modelsPageResetApiModelFormButton"),
 };
 
-el.newChatButton.addEventListener("click", () => createSession());
+el.chatNavButton.addEventListener("click", () => switchView("chat"));
+el.agentsNavButton.addEventListener("click", () => switchView("agents"));
+el.modelsNavButton.addEventListener("click", () => switchView("models"));
+el.newChatButton.addEventListener("click", async () => {
+  switchView("chat");
+  await createSession();
+});
 el.refreshStatusButton.addEventListener("click", () => loadModelStatuses());
-el.modelSettingsButton.addEventListener("click", () => openModelSettings());
-el.closeModelSettingsButton.addEventListener("click", () => closeModelSettings());
-el.modelSettingsModal.addEventListener("click", (event) => {
-  if (event.target === el.modelSettingsModal) closeModelSettings();
-});
-el.settingsRefreshButton.addEventListener("click", () => refreshSettingsModels(false));
-el.settingsSmokeButton.addEventListener("click", () => refreshSettingsModels(true));
-el.providerInput.addEventListener("change", () => applyProviderDefaults(false));
-el.apiModelForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  saveApiModel();
-});
-el.resetApiModelFormButton.addEventListener("click", () => resetApiModelForm());
+el.modelSettingsButton.addEventListener("click", () => switchView("models"));
 el.modelSelect.addEventListener("change", () => {
   renderModelStatuses();
   updateSendState();
@@ -70,6 +86,20 @@ el.attachButton.addEventListener("click", () => el.fileInput.click());
 el.fileInput.addEventListener("change", () => addSelectedFiles(el.fileInput.files));
 el.sendButton.addEventListener("click", () => sendMessage());
 el.stopButton.addEventListener("click", () => stopMessage());
+el.newAgentButton.addEventListener("click", () => resetAgentForm());
+el.agentForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveAgentModel();
+});
+el.resetAgentFormButton.addEventListener("click", () => resetAgentForm());
+el.modelsRefreshButton.addEventListener("click", () => refreshModelsPage(false));
+el.modelsSmokeButton.addEventListener("click", () => refreshModelsPage(true));
+el.modelsPageProviderInput.addEventListener("change", () => applyModelsPageProviderDefaults(false));
+el.modelsPageApiForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveModelsPageApiModel();
+});
+el.modelsPageResetApiModelFormButton.addEventListener("click", () => resetModelsPageApiModelForm());
 el.messageInput.addEventListener("input", () => {
   autosizeComposer();
   updateSendState();
@@ -85,12 +115,14 @@ init();
 
 async function init() {
   await loadModelStatuses();
+  await loadModelConfig();
   await loadSessions();
   if (state.sessions.length) {
     await loadSession(state.sessions[0].id);
   } else {
     await createSession();
   }
+  switchView("chat");
   autosizeComposer();
   updateSendState();
   state.statusTimer = setInterval(loadModelStatuses, 30000);
@@ -110,34 +142,368 @@ async function loadModelStatuses() {
     state.statusLoaded = true;
     syncModelOptions();
     renderModelStatuses();
+    renderSidebarPanels();
+    renderAgentWorkspace();
+    renderModelsWorkspace();
     updateSendState();
   } finally {
     el.refreshStatusButton.disabled = false;
   }
 }
 
-async function openModelSettings() {
-  el.modelSettingsModal.hidden = false;
-  await loadModelConfig();
-  renderSettingsModels();
-  applyProviderDefaults(true);
-}
-
-function closeModelSettings() {
-  el.modelSettingsModal.hidden = true;
-}
-
 async function loadModelConfig() {
   const response = await fetch("/api/config/models");
   if (!response.ok) return;
   state.modelConfig = await response.json();
-  renderSettingsModels();
+  renderSidebarPanels();
+  renderAgentWorkspace();
+  renderModelsWorkspace();
 }
 
-async function refreshSettingsModels(smoke) {
-  el.settingsStatusText.textContent = smoke ? "正在进行真实调用检测..." : "正在刷新检测...";
-  el.settingsRefreshButton.disabled = true;
-  el.settingsSmokeButton.disabled = true;
+function capabilityOptions() {
+  return state.modelConfig && state.modelConfig.capability_options
+    ? state.modelConfig.capability_options
+    : [
+        { id: "text", label: "文本" },
+        { id: "vision", label: "图片" },
+        { id: "files", label: "文件" },
+        { id: "file_read", label: "文件读取" },
+        { id: "web_search", label: "联网搜索" },
+        { id: "web_fetch", label: "网页抓取" },
+        { id: "streaming", label: "流式" },
+      ];
+}
+
+function renderModelsPageCapabilityInputs(selected) {
+  renderCapabilityInputGroup(el.modelsPageCapabilityInputs, selected);
+}
+
+function renderCapabilityInputGroup(container, selected) {
+  if (!container) return;
+  const selectedSet = new Set(selected && selected.length ? selected : ["text"]);
+  container.innerHTML = "";
+  capabilityOptions().forEach((option) => {
+    const label = document.createElement("label");
+    label.className = "capability-check";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = option.id;
+    input.checked = selectedSet.has(option.id);
+    if (option.id === "text") {
+      input.checked = true;
+      input.disabled = true;
+    }
+    const text = document.createElement("span");
+    text.textContent = option.label;
+    label.appendChild(input);
+    label.appendChild(text);
+    container.appendChild(label);
+  });
+}
+
+function selectedModelsPageCapabilities() {
+  return selectedCapabilityGroup(el.modelsPageCapabilityInputs);
+}
+
+function selectedCapabilityGroup(container) {
+  if (!container) return ["text"];
+  const selected = Array.from(container.querySelectorAll("input[type='checkbox']"))
+    .filter((input) => input.checked || input.value === "text")
+    .map((input) => input.value);
+  return Array.from(new Set(selected.length ? selected : ["text"]));
+}
+
+function generatedApiKeyEnv(modelId) {
+  const normalized = String(modelId || "api_model").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase();
+  return `AI_DEBATE_${normalized || "API_MODEL"}_API_KEY`;
+}
+
+function switchView(view) {
+  state.view = view;
+  el.chatView.hidden = view !== "chat";
+  el.agentsView.hidden = view !== "agents";
+  el.modelsView.hidden = view !== "models";
+  [el.chatNavButton, el.agentsNavButton, el.modelsNavButton].forEach((button) => {
+    button.classList.toggle("active", button.dataset.view === view);
+  });
+  renderSidebarPanels();
+  if (view === "agents") {
+    loadModelConfig();
+  }
+  if (view === "models") {
+    loadModelConfig();
+  }
+}
+
+function renderSidebarPanels() {
+  if (!el.sessionList) return;
+  el.sessionList.hidden = state.view !== "chat";
+  el.agentSidebarList.hidden = state.view !== "agents";
+  el.modelSidebarList.hidden = state.view !== "models";
+  const titles = {
+    chat: "对话列表",
+    agents: "Agent 配置",
+    models: "模型状态",
+  };
+  el.sidebarListTitle.textContent = titles[state.view] || "工作区";
+  renderAgentSidebar();
+  renderModelSidebar();
+}
+
+function agentConfigs() {
+  const configs = state.modelConfig && state.modelConfig.models ? state.modelConfig.models : [];
+  return configs.filter((config) => config.type === "agent");
+}
+
+function baseModelConfigs() {
+  const configs = state.modelConfig && state.modelConfig.models ? state.modelConfig.models : [];
+  return configs
+    .filter((config) => config.type !== "agent")
+    .sort((a, b) => {
+      const priority = (config) => {
+        if (config.id === "codex") return 0;
+        if (config.id === "claude") return 1;
+        if (config.type === "cli") return 2;
+        return 3;
+      };
+      return priority(a) - priority(b) || String(a.label || a.id).localeCompare(String(b.label || b.id));
+    });
+}
+
+function renderAgentSidebar() {
+  if (!el.agentSidebarList) return;
+  el.agentSidebarList.innerHTML = "";
+  const agents = agentConfigs();
+  if (!agents.length) {
+    const empty = document.createElement("div");
+    empty.className = "sidebar-empty";
+    empty.textContent = "暂无 Agent";
+    el.agentSidebarList.appendChild(empty);
+    return;
+  }
+  agents.forEach((agent) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mini-config-item";
+    button.addEventListener("click", () => {
+      switchView("agents");
+      populateAgentForm(agent);
+    });
+    const status = state.modelStatuses[agent.id] || {};
+    button.innerHTML = `<strong>${escapeHtml(agent.label || agent.id)}</strong><span>${escapeHtml(agent.base_model || "-")} · ${escapeHtml(statusText(status))}</span>`;
+    el.agentSidebarList.appendChild(button);
+  });
+}
+
+function renderModelSidebar() {
+  if (!el.modelSidebarList) return;
+  el.modelSidebarList.innerHTML = "";
+  state.models.forEach((model) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "mini-config-item";
+    item.addEventListener("click", () => switchView("models"));
+    const runtime = model.runtime_model || model.detail || "-";
+    item.innerHTML = `<strong>${escapeHtml(model.label || model.id)}</strong><span>${escapeHtml(statusText(model))} · ${escapeHtml(runtime)}</span>`;
+    el.modelSidebarList.appendChild(item);
+  });
+}
+
+function renderAgentWorkspace() {
+  if (!el.agentList) return;
+  renderAgentBaseModelOptions();
+  renderAgentToolInputs(currentSelectedAgentTools());
+  el.agentList.innerHTML = "";
+  const agents = agentConfigs();
+  if (!agents.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-panel";
+    empty.textContent = "还没有 Agent，右侧可以创建一个。";
+    el.agentList.appendChild(empty);
+    resetAgentForm();
+    return;
+  }
+  agents.forEach((agent) => {
+    const status = state.modelStatuses[agent.id] || {};
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "settings-model-item";
+    item.addEventListener("click", () => populateAgentForm(agent));
+    const title = document.createElement("strong");
+    title.textContent = agent.label || agent.id;
+    const meta = document.createElement("span");
+    meta.textContent = `${agent.id} · ${statusText(status)}`;
+    const detail = document.createElement("small");
+    detail.textContent = `底层模型：${agent.base_model || "-"} · 工具：${(agent.tools || []).join(" / ") || "-"}`;
+    item.appendChild(title);
+    item.appendChild(meta);
+    item.appendChild(detail);
+    el.agentList.appendChild(item);
+  });
+  if (!el.agentIdInput.value) {
+    populateAgentForm(agents[0]);
+  }
+}
+
+function renderAgentBaseModelOptions(selectedValue) {
+  if (!el.agentBaseModelInput) return;
+  const previous = selectedValue || el.agentBaseModelInput.value;
+  const bases = baseModelConfigs();
+  el.agentBaseModelInput.innerHTML = "";
+  bases.forEach((config) => {
+    const option = document.createElement("option");
+    option.value = config.id;
+    const status = state.modelStatuses[config.id] || {};
+    option.textContent = `${config.label || config.id}${status.ready ? " · 在线" : status.status ? ` · ${statusText(status)}` : ""}`;
+    el.agentBaseModelInput.appendChild(option);
+  });
+  const localReady = bases.find((config) => config.type === "cli" && state.modelStatuses[config.id]?.ready);
+  const anyReady = bases.find((config) => state.modelStatuses[config.id]?.ready);
+  if (bases.some((config) => config.id === previous)) {
+    el.agentBaseModelInput.value = previous;
+  } else if (localReady) {
+    el.agentBaseModelInput.value = localReady.id;
+  } else if (anyReady) {
+    el.agentBaseModelInput.value = anyReady.id;
+  } else if (bases.length) {
+    el.agentBaseModelInput.value = bases[0].id;
+  }
+}
+
+function agentToolOptions() {
+  return [
+    { id: "app.get_state", label: "应用状态" },
+    { id: "models.status", label: "模型状态" },
+    { id: "project.search", label: "项目搜索" },
+    { id: "project.read", label: "文件读取" },
+    { id: "chat.summarize", label: "会话摘要" },
+  ];
+}
+
+function renderAgentToolInputs(selected) {
+  if (!el.agentToolInputs) return;
+  const selectedSet = new Set(selected && selected.length ? selected : ["app.get_state", "models.status", "project.search", "chat.summarize"]);
+  el.agentToolInputs.innerHTML = "";
+  agentToolOptions().forEach((option) => {
+    const label = document.createElement("label");
+    label.className = "capability-check";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = option.id;
+    input.checked = selectedSet.has(option.id);
+    const text = document.createElement("span");
+    text.textContent = option.label;
+    label.appendChild(input);
+    label.appendChild(text);
+    el.agentToolInputs.appendChild(label);
+  });
+}
+
+function selectedAgentTools() {
+  const selected = Array.from(el.agentToolInputs.querySelectorAll("input[type='checkbox']"))
+    .filter((input) => input.checked)
+    .map((input) => input.value);
+  return selected.length ? selected : ["app.get_state", "models.status", "project.search", "chat.summarize"];
+}
+
+function currentSelectedAgentTools() {
+  if (!el.agentToolInputs || !el.agentToolInputs.children.length) return [];
+  return selectedAgentTools();
+}
+
+function populateAgentForm(agent) {
+  el.agentIdInput.value = agent.id || "";
+  el.agentLabelInput.value = agent.label || "";
+  el.agentEnabledInput.checked = agent.enabled !== false;
+  el.agentMaxStepsInput.value = agent.max_steps || 6;
+  renderAgentBaseModelOptions(agent.base_model);
+  renderAgentToolInputs(agent.tools || []);
+  el.agentStatusText.textContent = "";
+}
+
+function resetAgentForm() {
+  el.agentIdInput.value = "local_dev_agent";
+  el.agentLabelInput.value = "Agent · 本地开发助手";
+  el.agentEnabledInput.checked = true;
+  el.agentMaxStepsInput.value = 6;
+  renderAgentBaseModelOptions("");
+  renderAgentToolInputs(["app.get_state", "models.status", "project.search", "chat.summarize"]);
+  el.agentStatusText.textContent = "";
+}
+
+async function saveAgentModel() {
+  const payload = {
+    id: el.agentIdInput.value.trim(),
+    label: el.agentLabelInput.value.trim(),
+    base_model: el.agentBaseModelInput.value,
+    enabled: el.agentEnabledInput.checked,
+    tools: selectedAgentTools(),
+    max_steps: Number(el.agentMaxStepsInput.value || 6),
+    capabilities: ["text", "files", "file_read", "streaming"],
+  };
+  el.agentStatusText.textContent = "正在保存 Agent...";
+  try {
+    const response = await fetch("/api/config/agents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "保存失败");
+    state.modelConfig = result;
+    await loadModelStatuses();
+    await loadModelConfig();
+    populateAgentForm((state.modelConfig.models || []).find((config) => config.id === payload.id) || payload);
+    el.agentStatusText.textContent = "Agent 已保存，聊天模型列表已刷新";
+  } catch (error) {
+    el.agentStatusText.textContent = `保存失败：${error.message}`;
+  }
+}
+
+function renderModelsWorkspace() {
+  if (!el.modelsPageList) return;
+  el.modelsPageList.innerHTML = "";
+  const configs = state.modelConfig && state.modelConfig.models ? state.modelConfig.models : [];
+  configs.forEach((config) => {
+    const status = state.modelStatuses[config.id] || {};
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "settings-model-item";
+    item.addEventListener("click", () => {
+      if (config.type === "api") populateModelsPageApiModelForm(config);
+      if (config.type === "agent") switchView("agents");
+    });
+    const title = document.createElement("strong");
+    title.textContent = config.label || config.id;
+    const meta = document.createElement("span");
+    const runtime = status.runtime_model || config.model || config.base_model || "-";
+    meta.textContent = `${config.type} · ${runtime} · ${statusText(status)}`;
+    const detail = document.createElement("small");
+    detail.textContent = modelConfigDetail(config, status);
+    item.appendChild(title);
+    item.appendChild(meta);
+    item.appendChild(detail);
+    el.modelsPageList.appendChild(item);
+  });
+  if (!el.modelsPageModelIdInput.value) {
+    resetModelsPageApiModelForm();
+  }
+}
+
+function modelConfigDetail(config, status) {
+  if (config.type === "api") {
+    return `${config.provider || "api"} · ${config.has_api_key ? "Key 已保存" : "Key 未填写"} · ${capabilityText(config.capabilities)}`;
+  }
+  if (config.type === "agent") {
+    return `底层模型：${config.base_model || "-"} · ${status.detail || "Agent"}`;
+  }
+  return status.detail || "本地 CLI";
+}
+
+async function refreshModelsPage(smoke) {
+  el.modelsPageStatusText.textContent = smoke ? "正在进行真实调用检测..." : "正在刷新检测...";
+  el.modelsRefreshButton.disabled = true;
+  el.modelsSmokeButton.disabled = true;
   try {
     const response = await fetch(`/api/models/doctor${smoke ? "?smoke=1&include_disabled=1" : "?include_disabled=1"}`);
     if (!response.ok) throw new Error("检测失败");
@@ -151,28 +517,71 @@ async function refreshSettingsModels(smoke) {
     syncModelOptions();
     updateSendState();
     await loadModelConfig();
-    el.settingsStatusText.textContent = smoke ? "真实调用检测完成" : "检测已刷新";
+    el.modelsPageStatusText.textContent = smoke ? "真实调用检测完成" : "检测已刷新";
   } catch (error) {
-    el.settingsStatusText.textContent = `检测失败：${error.message}`;
+    el.modelsPageStatusText.textContent = `检测失败：${error.message}`;
   } finally {
-    el.settingsRefreshButton.disabled = false;
-    el.settingsSmokeButton.disabled = false;
+    el.modelsRefreshButton.disabled = false;
+    el.modelsSmokeButton.disabled = false;
   }
 }
 
-async function saveApiModel() {
+function populateModelsPageApiModelForm(config) {
+  el.modelsPageProviderInput.value = config.provider || "openai";
+  el.modelsPageModelIdInput.value = config.id || "";
+  el.modelsPageModelLabelInput.value = config.label || "";
+  el.modelsPageRuntimeModelInput.value = config.model || "";
+  el.modelsPageApiKeyInput.value = "";
+  el.modelsPageApiKeyInput.placeholder = config.has_api_key ? "已保存，留空表示不修改" : "保存到 .env.local";
+  el.modelsPageApiKeyEnvInput.value = config.api_key_env || generatedApiKeyEnv(config.id || "");
+  el.modelsPageBaseUrlInput.value = config.base_url || "";
+  el.modelsPageModelEnabledInput.checked = config.enabled !== false;
+  renderModelsPageCapabilityInputs(config.capabilities || ["text"]);
+  applyModelsPageProviderDefaults(true);
+}
+
+function resetModelsPageApiModelForm() {
+  el.modelsPageApiForm.reset();
+  el.modelsPageModelEnabledInput.checked = true;
+  el.modelsPageApiKeyInput.placeholder = "保存到 .env.local";
+  renderModelsPageCapabilityInputs(["text"]);
+  applyModelsPageProviderDefaults(false);
+}
+
+function applyModelsPageProviderDefaults(keepExisting) {
+  const provider = el.modelsPageProviderInput.value;
+  el.modelsPageBaseUrlField.hidden = provider !== "openai-compatible";
+  if (keepExisting && (el.modelsPageModelIdInput.value || el.modelsPageRuntimeModelInput.value || el.modelsPageModelLabelInput.value)) {
+    if (!el.modelsPageApiKeyEnvInput.value && el.modelsPageModelIdInput.value) {
+      el.modelsPageApiKeyEnvInput.value = generatedApiKeyEnv(el.modelsPageModelIdInput.value);
+    }
+    return;
+  }
+  const defaults = {
+    openai: { id: "openai_gpt", label: "OpenAI GPT", model: "gpt-5.5" },
+    anthropic: { id: "anthropic_opus", label: "Claude Opus API", model: "claude-opus-4-8" },
+    "openai-compatible": { id: "compatible_model", label: "OpenAI Compatible", model: "your-model-name" },
+  }[provider];
+  el.modelsPageModelIdInput.value = defaults.id;
+  el.modelsPageModelLabelInput.value = defaults.label;
+  el.modelsPageRuntimeModelInput.value = defaults.model;
+  el.modelsPageApiKeyEnvInput.value = generatedApiKeyEnv(defaults.id);
+  renderModelsPageCapabilityInputs(["text"]);
+}
+
+async function saveModelsPageApiModel() {
   const payload = {
-    provider: el.providerInput.value,
-    id: el.modelIdInput.value.trim(),
-    label: el.modelLabelInput.value.trim(),
-    model: el.runtimeModelInput.value.trim(),
-    api_key: el.apiKeyInput.value.trim(),
-    api_key_env: el.apiKeyEnvInput.value.trim(),
-    base_url: el.baseUrlInput.value.trim(),
-    enabled: el.modelEnabledInput.checked,
-    capabilities: ["text"],
+    provider: el.modelsPageProviderInput.value,
+    id: el.modelsPageModelIdInput.value.trim(),
+    label: el.modelsPageModelLabelInput.value.trim(),
+    model: el.modelsPageRuntimeModelInput.value.trim(),
+    api_key: el.modelsPageApiKeyInput.value.trim(),
+    api_key_env: el.modelsPageApiKeyEnvInput.value.trim(),
+    base_url: el.modelsPageBaseUrlInput.value.trim(),
+    enabled: el.modelsPageModelEnabledInput.checked,
+    capabilities: selectedModelsPageCapabilities(),
   };
-  el.settingsStatusText.textContent = "正在保存模型配置...";
+  el.modelsPageStatusText.textContent = "正在保存模型配置...";
   try {
     const response = await fetch("/api/config/models", {
       method: "POST",
@@ -182,89 +591,13 @@ async function saveApiModel() {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "保存失败");
     state.modelConfig = result;
-    el.apiKeyInput.value = "";
+    el.modelsPageApiKeyInput.value = "";
     await loadModelStatuses();
     await loadModelConfig();
-    el.settingsStatusText.textContent = "模型已保存，聊天模型列表已刷新";
+    el.modelsPageStatusText.textContent = "模型已保存，聊天模型列表已刷新";
   } catch (error) {
-    el.settingsStatusText.textContent = `保存失败：${error.message}`;
+    el.modelsPageStatusText.textContent = `保存失败：${error.message}`;
   }
-}
-
-function renderSettingsModels() {
-  if (!el.settingsModelList) return;
-  el.settingsModelList.innerHTML = "";
-  const configs = state.modelConfig && state.modelConfig.models ? state.modelConfig.models : [];
-  const statuses = state.modelStatuses || {};
-  configs.forEach((config) => {
-    const status = statuses[config.id] || {};
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "settings-model-item";
-    item.addEventListener("click", () => populateApiModelForm(config));
-    item.disabled = config.type !== "api";
-
-    const title = document.createElement("strong");
-    title.textContent = config.label || config.id;
-    const meta = document.createElement("span");
-    const readiness = statusText(status);
-    const runtime = status.runtime_model || config.model || "-";
-    meta.textContent = `${config.type} · ${runtime} · ${readiness}`;
-    const detail = document.createElement("small");
-    detail.textContent = config.type === "api"
-      ? `${config.provider || "api"} · ${config.has_api_key ? "Key 已保存" : "Key 未填写"}`
-      : status.detail || "本地 CLI";
-    item.appendChild(title);
-    item.appendChild(meta);
-    item.appendChild(detail);
-    el.settingsModelList.appendChild(item);
-  });
-}
-
-function populateApiModelForm(config) {
-  if (config.type !== "api") return;
-  el.providerInput.value = config.provider || "openai";
-  el.modelIdInput.value = config.id || "";
-  el.modelLabelInput.value = config.label || "";
-  el.runtimeModelInput.value = config.model || "";
-  el.apiKeyInput.value = "";
-  el.apiKeyInput.placeholder = config.has_api_key ? "已保存，留空表示不修改" : "保存到 .env.local";
-  el.apiKeyEnvInput.value = config.api_key_env || generatedApiKeyEnv(config.id || "");
-  el.baseUrlInput.value = config.base_url || "";
-  el.modelEnabledInput.checked = config.enabled !== false;
-  applyProviderDefaults(true);
-}
-
-function resetApiModelForm() {
-  el.apiModelForm.reset();
-  el.modelEnabledInput.checked = true;
-  el.apiKeyInput.placeholder = "保存到 .env.local";
-  applyProviderDefaults(true);
-}
-
-function applyProviderDefaults(keepExisting) {
-  const provider = el.providerInput.value;
-  el.baseUrlField.hidden = provider !== "openai-compatible";
-  if (keepExisting && (el.modelIdInput.value || el.runtimeModelInput.value || el.modelLabelInput.value)) {
-    if (!el.apiKeyEnvInput.value && el.modelIdInput.value) {
-      el.apiKeyEnvInput.value = generatedApiKeyEnv(el.modelIdInput.value);
-    }
-    return;
-  }
-  const defaults = {
-    openai: { id: "openai_gpt", label: "OpenAI GPT", model: "gpt-5.5" },
-    anthropic: { id: "anthropic_opus", label: "Claude Opus API", model: "claude-opus-4-8" },
-    "openai-compatible": { id: "compatible_model", label: "OpenAI Compatible", model: "your-model-name" },
-  }[provider];
-  el.modelIdInput.value = defaults.id;
-  el.modelLabelInput.value = defaults.label;
-  el.runtimeModelInput.value = defaults.model;
-  el.apiKeyEnvInput.value = generatedApiKeyEnv(defaults.id);
-}
-
-function generatedApiKeyEnv(modelId) {
-  const normalized = String(modelId || "api_model").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase();
-  return `AI_DEBATE_${normalized || "API_MODEL"}_API_KEY`;
 }
 
 async function loadSessions() {
@@ -272,6 +605,7 @@ async function loadSessions() {
   if (!response.ok) return;
   state.sessions = await response.json();
   renderSessions();
+  renderSidebarPanels();
 }
 
 async function createSession() {
@@ -293,6 +627,7 @@ async function loadSession(id) {
   state.session = await response.json();
   renderChat();
   renderSessions();
+  watchRunningSession();
 }
 
 async function sendMessage() {
@@ -337,6 +672,73 @@ async function sendMessage() {
   setSending(true);
   renderMessages(optimistic);
 
+  try {
+    await sendMessageStream({ content, model, attachments });
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    const fallbackSucceeded = await sendMessagePollingFallback({ content, model, attachments });
+    if (!fallbackSucceeded) {
+      state.attachments = pendingAttachments;
+      renderAttachmentTray();
+    }
+  } finally {
+    state.streamAbortController = null;
+    if (!state.session || state.session.status !== "running") {
+      setSending(false);
+    }
+  }
+  el.messageInput.focus();
+}
+
+async function sendMessageStream({ content, model, attachments }) {
+  const controller = new AbortController();
+  state.streamAbortController = controller;
+  const response = await fetch(`/api/chat/session/${encodeURIComponent(state.session.id)}/message/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content, model, attachments }),
+    signal: controller.signal,
+  });
+
+  if (!response.ok) throw new Error("stream request failed");
+  if (!response.body) {
+    throw new Error("stream body unsupported");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completed = false;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = consumeSseBuffer(buffer);
+    buffer = parsed.buffer;
+    parsed.events.forEach((event) => {
+      handleStreamEvent(event, model);
+      if (["done", "stopped", "error"].includes(event.event)) {
+        completed = true;
+      }
+    });
+  }
+
+  buffer += decoder.decode();
+  const parsed = consumeSseBuffer(buffer, true);
+  parsed.events.forEach((event) => {
+    handleStreamEvent(event, model);
+    if (["done", "stopped", "error"].includes(event.event)) {
+      completed = true;
+    }
+  });
+
+  if (!completed) {
+    await loadSession(state.session.id);
+  }
+}
+
+async function sendMessagePollingFallback({ content, model, attachments }) {
   const response = await fetch(`/api/chat/session/${encodeURIComponent(state.session.id)}/message`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -347,21 +749,131 @@ async function sendMessage() {
     state.session = await response.json();
     await loadSessions();
     renderChat();
+    watchRunningSession();
+    return true;
   } else {
-    state.attachments = pendingAttachments;
-    renderAttachmentTray();
     await loadSession(state.session.id);
+    setSending(false);
+    return false;
   }
-  setSending(false);
-  el.messageInput.focus();
+}
+
+function consumeSseBuffer(input, flush = false) {
+  const normalized = input.replace(/\r\n/g, "\n");
+  const events = [];
+  let cursor = 0;
+  while (true) {
+    const boundary = normalized.indexOf("\n\n", cursor);
+    if (boundary === -1) break;
+    const block = normalized.slice(cursor, boundary);
+    cursor = boundary + 2;
+    const event = parseSseBlock(block);
+    if (event) events.push(event);
+  }
+  const remainder = normalized.slice(cursor);
+  const buffer = flush ? "" : remainder;
+  if (flush && remainder.trim()) {
+    const event = parseSseBlock(remainder);
+    if (event) events.push(event);
+  }
+  return { events, buffer };
+}
+
+function parseSseBlock(block) {
+  const lines = String(block || "").split("\n");
+  let event = "message";
+  const data = [];
+  lines.forEach((line) => {
+    if (line.startsWith("event:")) {
+      event = line.slice(6).trim() || "message";
+    } else if (line.startsWith("data:")) {
+      data.push(line.slice(5).trimStart());
+    }
+  });
+  if (!data.length) return null;
+  try {
+    return { event, data: JSON.parse(data.join("\n")) };
+  } catch {
+    return null;
+  }
+}
+
+function handleStreamEvent(event, model) {
+  const payload = event.data || {};
+  if (event.event === "session" && payload.session) {
+    state.session = payload.session;
+    renderChat();
+    return;
+  }
+  if (event.event === "delta") {
+    applyStreamingAssistant(payload.content || "", model);
+    return;
+  }
+  if (["agent_plan", "tool_call", "tool_result", "approval_required", "ui_action"].includes(event.event)) {
+    applyAgentEvent(event.event, payload, model);
+    return;
+  }
+  if (event.event === "agent_message_delta") {
+    applyStreamingAssistant(payload.content || "", model);
+    return;
+  }
+  if (["done", "stopped", "error"].includes(event.event) && payload.session) {
+    state.session = payload.session;
+    renderChat();
+    loadSessions();
+    stopSessionPolling();
+  }
+}
+
+function applyAgentEvent(type, payload, model) {
+  if (!state.session) return;
+  const messages = state.session.messages || [];
+  const event = { type, ...(payload || {}) };
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].pending) {
+      const existing = Array.isArray(messages[index].agent_events) ? messages[index].agent_events : [];
+      messages[index] = {
+        ...messages[index],
+        model: messages[index].model || modelLabel(model),
+        agent_events: [...existing, event],
+        pending: true,
+      };
+      renderMessages(state.session);
+      setSending(true);
+      return;
+    }
+  }
+}
+
+function applyStreamingAssistant(content, model) {
+  if (!state.session) return;
+  const messages = state.session.messages || [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].pending) {
+      messages[index] = {
+        ...messages[index],
+        model: messages[index].model || modelLabel(model),
+        content: content || "正在生成...",
+        pending: true,
+      };
+      renderMessages(state.session);
+      setSending(true);
+      return;
+    }
+  }
 }
 
 async function stopMessage() {
   if (!state.session || !state.sending) return;
   el.stopButton.disabled = true;
+  stopSessionPolling();
   const response = await fetch(`/api/chat/session/${encodeURIComponent(state.session.id)}/stop`, {
     method: "POST",
   });
+  if (state.streamAbortController) {
+    state.streamAbortController.abort();
+    state.streamAbortController = null;
+  }
   if (response.ok) {
     state.session = await response.json();
     await loadSessions();
@@ -370,6 +882,32 @@ async function stopMessage() {
   setSending(false);
   el.stopButton.disabled = false;
   el.messageInput.focus();
+}
+
+function watchRunningSession() {
+  stopSessionPolling();
+  if (!state.session || state.session.status !== "running") return;
+  const sessionId = state.session.id;
+  state.chatPollTimer = setInterval(async () => {
+    if (!state.session || state.session.id !== sessionId) {
+      stopSessionPolling();
+      return;
+    }
+    const response = await fetch(`/api/chat/session/${encodeURIComponent(sessionId)}`);
+    if (!response.ok) return;
+    state.session = await response.json();
+    renderChat();
+    if (state.session.status !== "running") {
+      stopSessionPolling();
+      await loadSessions();
+    }
+  }, 1000);
+}
+
+function stopSessionPolling() {
+  if (!state.chatPollTimer) return;
+  clearInterval(state.chatPollTimer);
+  state.chatPollTimer = null;
 }
 
 function renderSessions() {
@@ -427,6 +965,11 @@ function renderModelStatuses() {
 
     button.appendChild(dot);
     button.appendChild(label);
+    if (status.capabilities && status.capabilities.length) {
+      const caps = document.createElement("small");
+      caps.textContent = capabilityText(status.capabilities);
+      button.appendChild(caps);
+    }
     el.modelStatusList.appendChild(button);
   });
   renderCurrentModelVersion();
@@ -467,6 +1010,7 @@ function renderCurrentModelVersion() {
   }
   const runtimeModel = status.runtime_model || "CLI 默认模型";
   el.currentModelVersion.textContent = `当前模型：${runtimeModel}`;
+  el.currentModelVersion.title = `能力：${capabilityText(status.capabilities)}`;
 }
 
 function modelStatusTitle(status) {
@@ -474,10 +1018,26 @@ function modelStatusTitle(status) {
   if (status.runtime_model) lines.push(`模型：${status.runtime_model}`);
   if (status.cli_version) lines.push(`CLI：${status.cli_version}`);
   if (status.api_key_env) lines.push(`API Key：${status.api_key_env}`);
-  if (status.capabilities && status.capabilities.length) lines.push(`能力：${status.capabilities.join(", ")}`);
+  if (status.capabilities && status.capabilities.length) lines.push(`能力：${capabilityText(status.capabilities)}`);
   if (status.runtime_model_source) lines.push(`来源：${status.runtime_model_source}`);
   if (!lines.length && status.detail) lines.push(status.detail);
   return lines.join("\n");
+}
+
+function capabilityText(capabilities) {
+  const labels = {
+    text: "文本",
+    vision: "图片",
+    files: "文件",
+    file_read: "读文件",
+    web_search: "搜索",
+    web_fetch: "抓网页",
+    streaming: "流式",
+  };
+  const list = Array.from(new Set(capabilities || []))
+    .map((item) => labels[item] || item)
+    .filter(Boolean);
+  return list.length ? list.join(" / ") : "未声明";
 }
 
 function renderMessages(session) {
@@ -507,6 +1067,9 @@ function renderMessages(session) {
     if (message.reasoning_summary) {
       body.insertBefore(renderReasoningSummary(message.reasoning_summary), body.firstChild);
     }
+    if (message.agent_events && message.agent_events.length) {
+      body.insertBefore(renderAgentEvents(message.agent_events), body.firstChild);
+    }
     if (message.attachments && message.attachments.length) {
       body.appendChild(renderMessageAttachments(message.attachments));
     }
@@ -532,6 +1095,66 @@ function renderReasoningSummary(summary) {
   details.appendChild(title);
   details.appendChild(content);
   return details;
+}
+
+function renderAgentEvents(events) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "agent-events";
+  const title = document.createElement("div");
+  title.className = "agent-events-title";
+  title.textContent = "Agent 执行过程";
+  wrapper.appendChild(title);
+
+  events.forEach((event) => {
+    const item = document.createElement("div");
+    item.className = `agent-event ${event.type || "event"}`;
+
+    const heading = document.createElement("div");
+    heading.className = "agent-event-heading";
+    heading.textContent = agentEventTitle(event);
+    item.appendChild(heading);
+
+    const body = document.createElement("div");
+    body.className = "agent-event-body";
+    if (event.type === "agent_plan" && Array.isArray(event.items)) {
+      const list = document.createElement("ol");
+      event.items.forEach((text) => {
+        const li = document.createElement("li");
+        li.textContent = text;
+        list.appendChild(li);
+      });
+      body.appendChild(list);
+    } else if (event.type === "tool_call") {
+      body.textContent = agentToolArgsText(event.args);
+    } else if (event.preview) {
+      const summary = document.createElement("p");
+      summary.textContent = event.summary || "";
+      const preview = document.createElement("pre");
+      preview.textContent = event.preview;
+      body.appendChild(summary);
+      body.appendChild(preview);
+    } else {
+      body.textContent = event.summary || event.reason || "";
+    }
+    item.appendChild(body);
+    wrapper.appendChild(item);
+  });
+  return wrapper;
+}
+
+function agentEventTitle(event) {
+  if (event.type === "agent_plan") return "计划";
+  if (event.type === "tool_call") return `调用工具：${event.tool || "-"}`;
+  if (event.type === "tool_result") return `工具结果：${event.tool || "-"}`;
+  if (event.type === "approval_required") return `等待确认：${event.tool || "-"}`;
+  if (event.type === "ui_action") return `建议操作：${event.label || event.action || "-"}`;
+  return event.type || "事件";
+}
+
+function agentToolArgsText(args) {
+  const keys = Object.keys(args || {});
+  if (!keys.length) return "无参数";
+  return keys.map((key) => `${key}: ${String(args[key])}`).join("，");
 }
 
 function messageLabel(message) {

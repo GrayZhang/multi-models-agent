@@ -10,115 +10,181 @@
     <div class="app-shell">
       <aside class="sidebar">
         <div class="brand">
-          <h1>AI Debate Chat</h1>
+          <div>
+            <h1>AI Debate Chat</h1>
+            <p>Local Agent Workspace</p>
+          </div>
           <button id="newChatButton" class="primary">新对话</button>
         </div>
-        <div id="sessionList" class="session-list"></div>
+        <nav class="workspace-nav" aria-label="工作区导航">
+          <button id="chatNavButton" class="workspace-nav-item active" type="button" data-view="chat">对话</button>
+          <button id="agentsNavButton" class="workspace-nav-item" type="button" data-view="agents">Agents</button>
+          <button id="modelsNavButton" class="workspace-nav-item" type="button" data-view="models">模型</button>
+        </nav>
+        <div class="sidebar-section">
+          <div class="sidebar-section-title" id="sidebarListTitle">对话列表</div>
+          <div id="sessionList" class="session-list"></div>
+          <div id="agentSidebarList" class="agent-sidebar-list" hidden></div>
+          <div id="modelSidebarList" class="agent-sidebar-list" hidden></div>
+        </div>
       </aside>
 
-      <main class="chat-shell">
-        <header class="chat-header">
-          <div class="chat-title">
-            <span class="eyebrow">当前对话</span>
-            <strong id="chatTitle">新对话</strong>
-          </div>
-          <div class="model-control">
-            <div class="model-picker">
-              <label for="modelSelect">模型</label>
-              <select id="modelSelect">
-                <option value="">检测中</option>
-              </select>
-              <span id="currentModelVersion" class="model-version">模型检测中</span>
+      <main class="workspace-main">
+        <section id="chatView" class="chat-shell">
+          <header class="chat-header">
+            <div class="chat-title">
+              <span class="eyebrow">当前对话</span>
+              <strong id="chatTitle">新对话</strong>
             </div>
-            <div id="modelStatusList" class="model-status-list" aria-live="polite"></div>
-            <button id="refreshStatusButton" class="status-refresh" type="button" aria-label="刷新模型状态">刷新</button>
-            <button id="modelSettingsButton" class="status-refresh" type="button">模型设置</button>
-          </div>
-        </header>
+            <div class="model-control">
+              <div class="model-picker">
+                <label for="modelSelect">模型</label>
+                <select id="modelSelect">
+                  <option value="">检测中</option>
+                </select>
+                <span id="currentModelVersion" class="model-version">模型检测中</span>
+              </div>
+              <div id="modelStatusList" class="model-status-list" aria-live="polite"></div>
+              <button id="refreshStatusButton" class="status-refresh" type="button" aria-label="刷新模型状态">刷新</button>
+              <button id="modelSettingsButton" class="status-refresh" type="button">模型设置</button>
+            </div>
+          </header>
 
-        <section id="messageList" class="message-list"></section>
+          <section id="messageList" class="message-list"></section>
 
-        <footer class="composer">
-          <div class="attachment-tray" id="attachmentTray" hidden></div>
-          <div class="composer-row">
-            <input id="fileInput" type="file" multiple hidden />
-            <button id="attachButton" class="attach-button" type="button">上传</button>
-            <textarea id="messageInput" rows="1" placeholder="输入消息"></textarea>
-            <button id="sendButton" class="primary">发送</button>
-            <button id="stopButton" class="stop-button" type="button" hidden>停止</button>
+          <footer class="composer">
+            <div class="attachment-tray" id="attachmentTray" hidden></div>
+            <div class="composer-row">
+              <input id="fileInput" type="file" multiple hidden />
+              <button id="attachButton" class="attach-button" type="button">上传</button>
+              <textarea id="messageInput" rows="1" placeholder="输入消息"></textarea>
+              <button id="sendButton" class="primary">发送</button>
+              <button id="stopButton" class="stop-button" type="button" hidden>停止</button>
+            </div>
+          </footer>
+        </section>
+
+        <section id="agentsView" class="workspace-view" hidden>
+          <header class="workspace-header">
+            <div>
+              <span class="eyebrow">Agent 管理</span>
+              <h2>本地 Agent 配置</h2>
+              <p>优先使用 Codex / Claude Code 作为底层模型，API 模型作为补充。</p>
+            </div>
+            <button id="newAgentButton" class="primary" type="button">新建 Agent</button>
+          </header>
+          <div class="workspace-grid">
+            <section class="workspace-card">
+              <h3>Agents</h3>
+              <div id="agentList" class="settings-model-list"></div>
+            </section>
+            <form id="agentForm" class="workspace-card config-form">
+              <h3>Agent 配置</h3>
+              <label>
+                Agent ID
+                <input id="agentIdInput" type="text" placeholder="local_dev_agent" autocomplete="off" />
+              </label>
+              <label>
+                显示名称
+                <input id="agentLabelInput" type="text" placeholder="Agent · 本地开发助手" autocomplete="off" />
+              </label>
+              <label>
+                底层模型
+                <select id="agentBaseModelInput"></select>
+              </label>
+              <label>
+                最大步骤
+                <input id="agentMaxStepsInput" type="number" min="1" max="12" value="6" />
+              </label>
+              <label>
+                <span class="checkbox-label">
+                  <input id="agentEnabledInput" type="checkbox" checked />
+                  显示在聊天模型列表
+                </span>
+              </label>
+              <fieldset class="capability-fieldset">
+                <legend>工具包</legend>
+                <div id="agentToolInputs" class="capability-inputs"></div>
+              </fieldset>
+              <div class="settings-actions">
+                <button id="resetAgentFormButton" type="button">恢复默认</button>
+                <button class="primary" type="submit">保存 Agent</button>
+              </div>
+              <p id="agentStatusText" class="settings-status"></p>
+            </form>
           </div>
-        </footer>
+        </section>
+
+        <section id="modelsView" class="workspace-view" hidden>
+          <header class="workspace-header">
+            <div>
+              <span class="eyebrow">模型管理</span>
+              <h2>本地与 API 模型</h2>
+              <p>Codex / Claude Code 自动检测，API 模型可在这里直接配置。</p>
+            </div>
+            <div class="settings-actions">
+              <button id="modelsRefreshButton" type="button">刷新检测</button>
+              <button id="modelsSmokeButton" type="button">真实调用检测</button>
+            </div>
+          </header>
+          <div class="workspace-grid">
+            <section class="workspace-card">
+              <h3>已检测模型</h3>
+              <div id="modelsPageList" class="settings-model-list"></div>
+              <p id="modelsPageStatusText" class="settings-status"></p>
+            </section>
+            <form id="modelsPageApiForm" class="workspace-card config-form">
+              <h3>API 模型配置</h3>
+              <label>
+                提供商
+                <select id="modelsPageProviderInput">
+                  <option value="openai">OpenAI Responses API</option>
+                  <option value="anthropic">Anthropic Messages API</option>
+                  <option value="openai-compatible">OpenAI-compatible API</option>
+                </select>
+              </label>
+              <label>
+                模型 ID
+                <input id="modelsPageModelIdInput" type="text" placeholder="openai_gpt" autocomplete="off" />
+              </label>
+              <label>
+                显示名称
+                <input id="modelsPageModelLabelInput" type="text" placeholder="OpenAI GPT" autocomplete="off" />
+              </label>
+              <label>
+                模型名称
+                <input id="modelsPageRuntimeModelInput" type="text" placeholder="gpt-5.5" autocomplete="off" />
+              </label>
+              <label>
+                API Key
+                <input id="modelsPageApiKeyInput" type="password" placeholder="保存到 .env.local" autocomplete="off" />
+              </label>
+              <label>
+                API Key 环境变量名
+                <input id="modelsPageApiKeyEnvInput" type="text" placeholder="AI_DEBATE_OPENAI_GPT_API_KEY" autocomplete="off" />
+              </label>
+              <label id="modelsPageBaseUrlField">
+                Base URL
+                <input id="modelsPageBaseUrlInput" type="text" placeholder="https://example.com/v1" autocomplete="off" />
+              </label>
+              <label>
+                <span class="checkbox-label">
+                  <input id="modelsPageModelEnabledInput" type="checkbox" checked />
+                  启用这个模型
+                </span>
+              </label>
+              <fieldset class="capability-fieldset">
+                <legend>模型能力</legend>
+                <div id="modelsPageCapabilityInputs" class="capability-inputs"></div>
+              </fieldset>
+              <div class="settings-actions">
+                <button id="modelsPageResetApiModelFormButton" type="button">清空</button>
+                <button class="primary" type="submit">保存并刷新</button>
+              </div>
+            </form>
+          </div>
+        </section>
       </main>
-    </div>
-
-    <div id="modelSettingsModal" class="modal-backdrop" hidden>
-      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modelSettingsTitle">
-        <header class="modal-header">
-          <div>
-            <h2 id="modelSettingsTitle">模型设置</h2>
-            <p>配置 API 模型后，检测通过就会出现在聊天模型列表里。</p>
-          </div>
-          <button id="closeModelSettingsButton" class="icon-button" type="button" aria-label="关闭">×</button>
-        </header>
-
-        <div class="settings-grid">
-          <section class="settings-panel">
-            <h3>已检测模型</h3>
-            <div id="settingsModelList" class="settings-model-list"></div>
-            <div class="settings-actions">
-              <button id="settingsRefreshButton" type="button">刷新检测</button>
-              <button id="settingsSmokeButton" type="button">真实调用检测</button>
-            </div>
-            <p id="settingsStatusText" class="settings-status"></p>
-          </section>
-
-          <form id="apiModelForm" class="settings-panel">
-            <h3>添加 / 编辑 API 模型</h3>
-            <label>
-              提供商
-              <select id="providerInput">
-                <option value="openai">OpenAI Responses API</option>
-                <option value="anthropic">Anthropic Messages API</option>
-                <option value="openai-compatible">OpenAI-compatible API</option>
-              </select>
-            </label>
-            <label>
-              模型 ID
-              <input id="modelIdInput" type="text" placeholder="openai_gpt" autocomplete="off" />
-            </label>
-            <label>
-              显示名称
-              <input id="modelLabelInput" type="text" placeholder="OpenAI GPT" autocomplete="off" />
-            </label>
-            <label>
-              模型名称
-              <input id="runtimeModelInput" type="text" placeholder="gpt-5.5" autocomplete="off" />
-            </label>
-            <label>
-              API Key
-              <input id="apiKeyInput" type="password" placeholder="保存到 .env.local" autocomplete="off" />
-            </label>
-            <label>
-              API Key 环境变量名
-              <input id="apiKeyEnvInput" type="text" placeholder="AI_DEBATE_OPENAI_GPT_API_KEY" autocomplete="off" />
-            </label>
-            <label id="baseUrlField">
-              Base URL
-              <input id="baseUrlInput" type="text" placeholder="https://example.com/v1" autocomplete="off" />
-            </label>
-            <label>
-              <span class="checkbox-label">
-                <input id="modelEnabledInput" type="checkbox" checked />
-                启用这个模型
-              </span>
-            </label>
-            <div class="settings-actions">
-              <button id="resetApiModelFormButton" type="button">清空</button>
-              <button class="primary" type="submit">保存并刷新</button>
-            </div>
-          </form>
-        </div>
-      </section>
     </div>
 
     <script src="/app.js"></script>
