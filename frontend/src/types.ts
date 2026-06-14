@@ -31,6 +31,7 @@ export type ModelConfig = {
   runtime?: string;
   approval_required?: string[];
   max_steps?: number;
+  runtime_policy?: AgentRuntimePolicy;
   source?: string;
   editable?: boolean;
 };
@@ -66,6 +67,7 @@ export type ModelStatus = {
   runtime?: string;
   approval_required?: string[];
   max_steps?: number;
+  runtime_policy?: AgentRuntimePolicy;
   source?: string;
   checked_at?: string;
   command?: string;
@@ -109,6 +111,66 @@ export type AgentEvent = {
   summary?: string;
   reason?: string;
   preview?: string;
+  target_model?: string;
+  target_label?: string;
+  capabilities?: string[];
+  approval_key?: string;
+};
+
+export type WorkflowTask = {
+  id: string;
+  title: string;
+  description?: string;
+  status: "active" | "blocked" | "review" | "done" | string;
+  source_message_id?: string;
+  run_ids?: string[];
+  approval_ids?: string[];
+  learning_ids?: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type WorkflowRun = {
+  id: string;
+  task_id?: string;
+  model: string;
+  status: "running" | "completed" | "failed" | "stopped" | string;
+  source_message_id?: string;
+  message_id?: string;
+  event_count?: number;
+  events?: AgentEvent[];
+  approval_ids?: string[];
+  recovery_of?: string;
+  summary?: string;
+  error?: string;
+  started_at: string;
+  updated_at?: string;
+  finished_at?: string;
+};
+
+export type WorkflowApproval = {
+  id: string;
+  task_id?: string;
+  run_id?: string;
+  approval_key?: string;
+  action: string;
+  args?: Record<string, unknown>;
+  reason: string;
+  status: "pending" | "approved" | "rejected" | string;
+  note?: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type WorkflowLearning = {
+  id: string;
+  task_id?: string;
+  run_id?: string;
+  title: string;
+  content: string;
+  status: "draft" | "saved" | string;
+  created_at: string;
+  updated_at: string;
 };
 
 export type ChatMessage = {
@@ -122,6 +184,10 @@ export type ChatMessage = {
   agent_events?: AgentEvent[];
   pending?: boolean;
   source?: unknown;
+  task_id?: string;
+  run_id?: string;
+  approval_id?: string;
+  learning_id?: string;
 };
 
 export type ChatSession = {
@@ -134,6 +200,10 @@ export type ChatSession = {
   message_count?: number;
   active_model?: string;
   active_started_at?: string;
+  tasks?: WorkflowTask[];
+  runs?: WorkflowRun[];
+  approvals?: WorkflowApproval[];
+  learnings?: WorkflowLearning[];
 };
 
 export type DraftAttachment = Attachment & {
@@ -145,6 +215,20 @@ export type DraftAttachment = Attachment & {
 export type StreamEvent = {
   event: string;
   data: Record<string, unknown>;
+};
+
+export type AgentRuntimeMode = "read_only" | "sandbox" | "project" | "auto";
+
+export type AgentRuntimePolicy = {
+  mode: AgentRuntimeMode;
+  resolved_mode?: AgentRuntimeMode;
+  workspace_root: string;
+  sandbox_root: string;
+  network_policy: "disabled" | "localhost" | "internet";
+  blocked_paths: string[];
+  command_allowlist: string[];
+  approval_required: string[];
+  mode_reason?: string;
 };
 
 export type ApiModelForm = {
@@ -167,4 +251,5 @@ export type AgentForm = {
   enabled: boolean;
   tools: string[];
   capabilities: string[];
+  runtime_policy: AgentRuntimePolicy;
 };

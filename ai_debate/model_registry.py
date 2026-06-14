@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_debate.cli import PROJECT_ROOT, printable_command
+from ai_debate.agent_policy import normalize_runtime_policy
 
 
 DEFAULT_CLAUDE_MODEL = "claude-opus-4-8"
@@ -54,6 +55,7 @@ class ModelConfig:
     runtime: str = ""
     approval_required: list[str] = field(default_factory=list)
     max_steps: int = 6
+    runtime_policy: dict[str, Any] = field(default_factory=dict)
     source: str = "built-in"
 
 
@@ -153,6 +155,7 @@ def load_model_configs(include_disabled: bool = False) -> list[ModelConfig]:
                 runtime=str(updates.get("runtime", base.runtime)),
                 approval_required=list(updates.get("approval_required", base.approval_required) or []),
                 max_steps=int(updates.get("max_steps", base.max_steps) or base.max_steps),
+                runtime_policy=normalize_runtime_policy(updates.get("runtime_policy", base.runtime_policy)),
                 source=config_source_label(path),
             )
             models[model_id] = config
@@ -336,6 +339,7 @@ def base_status(config: ModelConfig) -> dict[str, Any]:
         "runtime": config.runtime,
         "approval_required": config.approval_required,
         "max_steps": config.max_steps,
+        "runtime_policy": normalize_runtime_policy(config.runtime_policy),
         "source": config.source,
         "checked_at": current_iso(),
     }
@@ -622,6 +626,7 @@ def public_model_config(config: ModelConfig, env: dict[str, str]) -> dict[str, A
         "runtime": config.runtime,
         "approval_required": config.approval_required,
         "max_steps": config.max_steps,
+        "runtime_policy": normalize_runtime_policy(config.runtime_policy),
         "source": config.source,
         "editable": config.source == "config/models.local.toml" or config.type == "api",
     }
@@ -679,6 +684,9 @@ def save_agent_model(payload: dict[str, Any]) -> dict[str, Any]:
     approval_required = normalize_tool_names(payload.get("approval_required"))
     max_steps = bounded_int(payload.get("max_steps"), default=6, minimum=1, maximum=12)
     timeout = bounded_int(payload.get("timeout"), default=900, minimum=30, maximum=3600)
+    runtime_policy = normalize_runtime_policy(payload.get("runtime_policy"))
+    runtime_policy.pop("resolved_mode", None)
+    runtime_policy.pop("mode_reason", None)
 
     section = {
         "enabled": bool(payload.get("enabled", True)),
@@ -691,6 +699,7 @@ def save_agent_model(payload: dict[str, Any]) -> dict[str, Any]:
         "approval_required": approval_required,
         "max_steps": max_steps,
         "timeout": timeout,
+        "runtime_policy": runtime_policy,
     }
 
     data = load_local_models_data()
@@ -719,9 +728,46 @@ def validate_base_model(value: object, agent_id: str) -> str:
 
 
 def normalize_tools(value: object) -> list[str]:
-    allowed = {"app.get_state", "models.status", "project.search", "project.read", "chat.summarize"}
-    result = [item for item in normalize_tool_names(value) if item in allowed]
-    return result or ["app.get_state", "models.status", "project.search", "chat.summarize"]
+    allowed = {
+        "app.get_state",
+        "models.status",
+        "project.search",
+        "project.read",
+        "chat.summarize",
+        "ai.delegate",
+        "fs.write",
+        "fs.patch",
+        "shell.run",
+        "web.start",
+        "web.check",
+    }
+    aliases = {
+        "grep": "project.search",
+        "list_files": "project.search",
+        "read_file": "project.read",
+        "write_file": "fs.write",
+        "apply_patch": "fs.patch",
+        "run_shell": "shell.run",
+        "start_web": "web.start",
+        "check_web": "web.check",
+    }
+    result: list[str] = []
+    for item in normalize_tool_names(value):
+        tool = aliases.get(item, item)
+        if tool in allowed and tool not in result:
+            result.append(tool)
+    return result or [
+        "app.get_state",
+        "models.status",
+        "project.search",
+        "chat.summarize",
+        "ai.delegate",
+        "fs.write",
+        "fs.patch",
+        "shell.run",
+        "web.start",
+        "web.check",
+    ]
 
 
 def normalize_tool_names(value: object) -> list[str]:
@@ -814,6 +860,7 @@ def write_local_models_data(data: dict[str, Any]) -> None:
             "tools",
             "approval_required",
             "max_steps",
+            "runtime_policy",
             "max_tokens",
             "timeout",
         ):
@@ -831,6 +878,8 @@ def toml_value(value: Any) -> str:
         return str(value)
     if isinstance(value, list):
         return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{key} = {toml_value(value[key])}" for key in sorted(value)) + " }"
     return json.dumps(str(value), ensure_ascii=False)
 
 

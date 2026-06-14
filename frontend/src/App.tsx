@@ -28,18 +28,24 @@ import {
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   createSession,
+  createWorkflowTask,
+  decideWorkflowApproval,
   fetchModelConfig,
   fetchModelStatuses,
   fetchSession,
   fetchSessions,
+  recoverWorkflowRun,
   saveAgentModel,
   saveApiModel,
+  saveWorkflowLearning,
   sendMessageStream,
   stopSession,
 } from "./api";
 import type {
   AgentEvent,
   AgentForm,
+  AgentRuntimeMode,
+  AgentRuntimePolicy,
   ApiModelForm,
   ChatMessage,
   ChatSession,
@@ -48,6 +54,9 @@ import type {
   ModelConfigPayload,
   ModelStatus,
   ModelStatusPayload,
+  WorkflowApproval,
+  WorkflowRun,
+  WorkflowTask,
   WorkspaceView,
 } from "./types";
 import {
@@ -64,7 +73,25 @@ import {
 } from "./lib/utils";
 
 const MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024;
-const TOOL_OPTIONS = ["read_file", "list_files", "grep", "web_fetch", "web_search", "shell"];
+const TOOL_OPTIONS = [
+  { id: "app.get_state", label: "应用状态" },
+  { id: "models.status", label: "模型状态" },
+  { id: "project.search", label: "项目搜索" },
+  { id: "project.read", label: "文件读取" },
+  { id: "chat.summarize", label: "会话摘要" },
+  { id: "ai.delegate", label: "AI 自动补位" },
+  { id: "fs.write", label: "写文件" },
+  { id: "fs.patch", label: "打补丁" },
+  { id: "shell.run", label: "运行命令" },
+  { id: "web.start", label: "启动 Web" },
+  { id: "web.check", label: "检查 Web" },
+];
+const RUNTIME_MODE_OPTIONS: Array<{ id: AgentRuntimeMode; label: string; description: string }> = [
+  { id: "auto", label: "自动", description: "按本轮指令选择" },
+  { id: "read_only", label: "只读", description: "只分析不改文件" },
+  { id: "sandbox", label: "沙箱", description: "在副本里试" },
+  { id: "project", label: "项目目录", description: "直接改当前项目" },
+];
 
 const DEFAULT_API_FORM: ApiModelForm = {
   provider: "openai",
@@ -78,14 +105,56 @@ const DEFAULT_API_FORM: ApiModelForm = {
   capabilities: ["text", "streaming"],
 };
 
+const DEFAULT_RUNTIME_POLICY: AgentRuntimePolicy = {
+  mode: "auto",
+  workspace_root: "/Users/fill/Documents/Codex/codex-to-claude",
+  sandbox_root: ".agent_sandbox",
+  network_policy: "localhost",
+  blocked_paths: [
+    ".env",
+    ".env.local",
+    ".git",
+    ".agent_sandbox",
+    "chats",
+    "debates",
+    "logs",
+    "web_inputs",
+    "video",
+    "config/models.local.toml",
+    "frontend/node_modules",
+    "frontend/dist",
+  ],
+  command_allowlist: [
+    "./scripts/doctor.sh",
+    "./scripts/bootstrap.sh",
+    "npm run build",
+    "python3 -m py_compile",
+    "git status",
+    "git diff",
+  ],
+  approval_required: ["doctor_smoke", "destructive_shell", "sensitive_paths"],
+};
+
 const DEFAULT_AGENT_FORM: AgentForm = {
   id: "",
   label: "",
   base_model: "",
   max_steps: 6,
   enabled: true,
-  tools: ["read_file", "list_files", "grep"],
-  capabilities: ["text", "files", "file_read", "streaming"],
+  tools: [
+    "app.get_state",
+    "models.status",
+    "project.search",
+    "chat.summarize",
+    "ai.delegate",
+    "fs.write",
+    "fs.patch",
+    "shell.run",
+    "web.start",
+    "web.check",
+  ],
+  capabilities: ["text", "files", "file_read", "streaming", "web_search", "web_fetch"],
+  runtime_policy: DEFAULT_RUNTIME_POLICY,
 };
 
 function App() {
@@ -105,6 +174,7 @@ function App() {
   const [statusOpen, setStatusOpen] = useState(false);
   const [apiForm, setApiForm] = useState<ApiModelForm>(DEFAULT_API_FORM);
   const [agentForm, setAgentForm] = useState<AgentForm>(DEFAULT_AGENT_FORM);
+  const [turnRuntimeMode, setTurnRuntimeMode] = useState<AgentRuntimeMode | "default">("default");
   const [savingModel, setSavingModel] = useState(false);
   const [savingAgent, setSavingAgent] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -238,6 +308,7 @@ function App() {
         content,
         model: selectedModel,
         attachments: upload,
+        runtimePolicyOverride: selectedStatus?.type === "agent" ? runtimePolicyOverrideForTurn(turnRuntimeMode) : undefined,
         signal: controller.signal,
         onEvent: (streamEvent) => {
           if (streamEvent.event === "session" && streamEvent.data.session) {
@@ -288,6 +359,60 @@ function App() {
     }
   }
 
+  async function handleCreateTask() {
+    if (!session) return;
+    try {
+      const next = await createWorkflowTask(session.id);
+      mergeSession(next);
+      setNotice("当前对话已升级为任务。");
+    } catch (error) {
+      setNotice(errorMessage(error));
+    }
+  }
+
+  async function handleDecideApproval(approval: WorkflowApproval, status: "approved" | "rejected", recover = false) {
+    if (!session) return;
+    try {
+      const decided = await decideWorkflowApproval(session.id, approval.id, status);
+      mergeSession(decided);
+      if (status === "approved" && recover && approval.run_id) {
+        setSending(true);
+        const recovered = await recoverWorkflowRun(session.id, approval.run_id);
+        mergeSession(recovered);
+        await pollSessionUntilIdle(session.id);
+      }
+    } catch (error) {
+      setNotice(errorMessage(error));
+    } finally {
+      if (status === "approved" && recover) setSending(false);
+    }
+  }
+
+  async function handleRecoverRun(run: WorkflowRun) {
+    if (!session || !run.id) return;
+    try {
+      setSending(true);
+      const next = await recoverWorkflowRun(session.id, run.id);
+      mergeSession(next);
+      await pollSessionUntilIdle(session.id);
+    } catch (error) {
+      setNotice(errorMessage(error));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleSaveLearning(run?: WorkflowRun) {
+    if (!session) return;
+    try {
+      const next = await saveWorkflowLearning(session.id, run?.id || "");
+      mergeSession(next);
+      setNotice("已把本轮经验保存到当前对话。");
+    } catch (error) {
+      setNotice(errorMessage(error));
+    }
+  }
+
   function applyStreamDelta(content: string) {
     setSession((prev) => {
       if (!prev) return prev;
@@ -300,6 +425,15 @@ function App() {
       }
       return { ...prev, status: "running", messages };
     });
+  }
+
+  async function pollSessionUntilIdle(sessionId: string) {
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      await delay(1000);
+      const next = await fetchSession(sessionId);
+      mergeSession(next);
+      if (next.status !== "running") return;
+    }
   }
 
   function applyAgentEvent(event: AgentEvent) {
@@ -344,6 +478,13 @@ function App() {
     setAgentForm((form) => ({ ...form, tools: toggleValue(form.tools, id) }));
   }
 
+  function updateAgentRuntimePolicy(patch: Partial<AgentRuntimePolicy>) {
+    setAgentForm((form) => ({
+      ...form,
+      runtime_policy: normalizeRuntimePolicy({ ...form.runtime_policy, ...patch }),
+    }));
+  }
+
   async function handleSaveApiModel(event: FormEvent) {
     event.preventDefault();
     setSavingModel(true);
@@ -384,6 +525,7 @@ function App() {
       setAgentForm({
         ...DEFAULT_AGENT_FORM,
         base_model: payload.base_model,
+        runtime_policy: normalizeRuntimePolicy(agentForm.runtime_policy),
       });
       setNotice("Agent 配置已保存。");
     } catch (error) {
@@ -416,6 +558,7 @@ function App() {
         enabled: model.enabled,
         tools: model.tools || [],
         capabilities: model.capabilities || ["text", "files", "file_read", "streaming"],
+        runtime_policy: normalizeRuntimePolicy(model.runtime_policy),
       });
       setView("agents");
     }
@@ -463,6 +606,11 @@ function App() {
         {view === "chat" ? (
           <section className="workspace-grid">
             <div className="conversation-panel">
+              <WorkflowBar
+                session={session}
+                onCreateTask={() => void handleCreateTask()}
+                onOpenWorkflow={() => setStatusOpen(true)}
+              />
               <MessageList messages={currentMessages} loading={loading} />
               <div ref={messageEndRef} />
               <Composer
@@ -477,6 +625,9 @@ function App() {
                 onFiles={(files) => void handleFiles(files)}
                 onRemoveAttachment={removeAttachment}
                 stopping={stopping}
+                selectedStatus={selectedStatus}
+                turnRuntimeMode={turnRuntimeMode}
+                onTurnRuntimeModeChange={setTurnRuntimeMode}
               />
             </div>
             <StatusDrawer
@@ -487,6 +638,10 @@ function App() {
               onClose={() => setStatusOpen(false)}
               onRefresh={() => void refreshStatuses()}
               onViewChange={setView}
+              onCreateTask={() => void handleCreateTask()}
+              onDecideApproval={(approval, status, recover) => void handleDecideApproval(approval, status, recover)}
+              onRecoverRun={(run) => void handleRecoverRun(run)}
+              onSaveLearning={(run) => void handleSaveLearning(run)}
             />
           </section>
         ) : null}
@@ -512,6 +667,7 @@ function App() {
             agentForm={agentForm}
             saving={savingAgent}
             onFormChange={setAgentForm}
+            onRuntimePolicyChange={updateAgentRuntimePolicy}
             onToggleCapability={toggleAgentCapability}
             onToggleTool={toggleAgentTool}
             onSubmit={handleSaveAgent}
@@ -673,6 +829,10 @@ function StatusDrawer(props: {
   onClose: () => void;
   onRefresh: () => void;
   onViewChange: (view: WorkspaceView) => void;
+  onCreateTask: () => void;
+  onDecideApproval: (approval: WorkflowApproval, status: "approved" | "rejected", recover: boolean) => void;
+  onRecoverRun: (run: WorkflowRun) => void;
+  onSaveLearning: (run?: WorkflowRun) => void;
 }) {
   const ready = props.statuses.filter((item) => item.ready);
   if (!props.open) return null;
@@ -717,6 +877,14 @@ function StatusDrawer(props: {
         </div>
       </dl>
 
+      <WorkflowPanel
+        session={props.session}
+        onCreateTask={props.onCreateTask}
+        onDecideApproval={props.onDecideApproval}
+        onRecoverRun={props.onRecoverRun}
+        onSaveLearning={props.onSaveLearning}
+      />
+
       <div className="drawer-actions">
         <button className="secondary-button" type="button" onClick={props.onRefresh}>
           <RefreshCcw size={16} />
@@ -728,6 +896,103 @@ function StatusDrawer(props: {
         </button>
       </div>
     </aside>
+  );
+}
+
+function WorkflowPanel(props: {
+  session: ChatSession | null;
+  onCreateTask: () => void;
+  onDecideApproval: (approval: WorkflowApproval, status: "approved" | "rejected", recover: boolean) => void;
+  onRecoverRun: (run: WorkflowRun) => void;
+  onSaveLearning: (run?: WorkflowRun) => void;
+}) {
+  const task = activeWorkflowTask(props.session);
+  const run = latestWorkflowRun(props.session);
+  const approvals = pendingWorkflowApprovals(props.session);
+  const learnings = props.session?.learnings || [];
+  return (
+    <section className="workflow-panel">
+      <div className="card-title">
+        <FileText size={18} />
+        <span>任务与运行</span>
+      </div>
+
+      <div className="workflow-card compact">
+        <span className="eyebrow">当前任务</span>
+        {task ? (
+          <>
+            <strong>{task.title}</strong>
+            <small>{workflowStatusLabel(task.status)} · {task.run_ids?.length || 0} 个 Run</small>
+          </>
+        ) : (
+          <>
+            <strong>未升级任务</strong>
+            <small>聊天仍可正常使用，长任务可升级后追踪。</small>
+            <button className="wide-button" type="button" onClick={props.onCreateTask}>
+              <Plus size={15} />
+              升级当前对话
+            </button>
+          </>
+        )}
+      </div>
+
+      {run ? (
+        <div className="workflow-card compact">
+          <span className="eyebrow">最近 Run</span>
+          <strong>{run.model}</strong>
+          <small>{workflowStatusLabel(run.status)} · 事件 {run.event_count || run.events?.length || 0} 条</small>
+          {run.error ? <small className="danger-copy">{run.error}</small> : null}
+          <div className="workflow-card-actions">
+            {run.status === "failed" || run.status === "stopped" || approvals.some((item) => item.run_id === run.id) ? (
+              <button className="secondary-button" type="button" onClick={() => props.onRecoverRun(run)}>
+                <RefreshCcw size={15} />
+                恢复运行
+              </button>
+            ) : null}
+            {run.status === "completed" ? (
+              <button className="secondary-button" type="button" onClick={() => props.onSaveLearning(run)}>
+                <Check size={15} />
+                保存经验
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {approvals.length ? (
+        <div className="workflow-list">
+          <span className="eyebrow">待审批</span>
+          {approvals.map((approval) => (
+            <div className="approval-card" key={approval.id}>
+              <strong>{approval.action}</strong>
+              <small>{approval.reason}</small>
+              <div className="workflow-card-actions">
+                <button className="primary-button" type="button" onClick={() => props.onDecideApproval(approval, "approved", true)}>
+                  <Check size={15} />
+                  批准并恢复
+                </button>
+                <button className="secondary-button danger" type="button" onClick={() => props.onDecideApproval(approval, "rejected", false)}>
+                  <X size={15} />
+                  拒绝
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {learnings.length ? (
+        <div className="workflow-list">
+          <span className="eyebrow">已保存经验</span>
+          {learnings.slice(-3).map((learning) => (
+            <div className="learning-row" key={learning.id}>
+              <strong>{learning.title}</strong>
+              <small>{formatDate(learning.created_at)}</small>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -767,6 +1032,42 @@ function ModelStrip(props: {
         </button>
       </div>
     </div>
+  );
+}
+
+function WorkflowBar(props: {
+  session: ChatSession | null;
+  onCreateTask: () => void;
+  onOpenWorkflow: () => void;
+}) {
+  const task = activeWorkflowTask(props.session);
+  const run = latestWorkflowRun(props.session);
+  const approvals = pendingWorkflowApprovals(props.session);
+  const learnings = props.session?.learnings || [];
+  return (
+    <section className="workflow-bar">
+      <div>
+        <span className="eyebrow">Agent 工作流</span>
+        <strong>{task?.title || "聊天优先，需要时升级任务"}</strong>
+      </div>
+      <div className="workflow-metrics">
+        <span>{run ? `Run ${run.status}` : "暂无 Run"}</span>
+        <span>{approvals.length} 待审批</span>
+        <span>{learnings.length} 经验</span>
+      </div>
+      <div className="workflow-actions">
+        {!task ? (
+          <button className="secondary-button" type="button" onClick={props.onCreateTask}>
+            <Plus size={15} />
+            升级为任务
+          </button>
+        ) : null}
+        <button className="secondary-button" type="button" onClick={props.onOpenWorkflow}>
+          <ShieldCheck size={15} />
+          查看工作流
+        </button>
+      </div>
+    </section>
   );
 }
 
@@ -857,14 +1158,30 @@ function AgentEventList({ events }: { events: AgentEvent[] }) {
       <div className="agent-events">
         {events.slice(-5).map((event, index) => (
           <div key={`${event.type}-${index}`} className="agent-event">
-            <Wrench size={14} />
-            <span>{event.label || event.tool || event.type}</span>
+            {agentEventIcon(event)}
+            <span>{agentEventTitle(event)}</span>
             {event.summary ? <small>{event.summary}</small> : null}
+            {event.capabilities?.length ? <small>能力：{capabilityText(event.capabilities)}</small> : null}
+            {event.preview ? <pre>{event.preview}</pre> : null}
           </div>
         ))}
       </div>
     </details>
   );
+}
+
+function agentEventIcon(event: AgentEvent) {
+  if (event.type.startsWith("agent_delegate")) return <Sparkles size={14} />;
+  if (event.type === "capability_gap") return <ShieldCheck size={14} />;
+  return <Wrench size={14} />;
+}
+
+function agentEventTitle(event: AgentEvent) {
+  const target = event.target_label || event.target_model;
+  if (event.type === "agent_delegate" && target) return `${event.label || "AI 自动补位"} -> ${target}`;
+  if (event.type === "agent_delegate_result" && target) return `${event.label || "AI 补位结果"} · ${target}`;
+  if (event.type === "agent_delegate_error" && target) return `${event.label || "AI 补位失败"} · ${target}`;
+  return event.label || event.tool || event.type;
 }
 
 function Composer(props: {
@@ -879,7 +1196,12 @@ function Composer(props: {
   onStop: () => void;
   onFiles: (files: FileList | null) => void;
   onRemoveAttachment: (id: string) => void;
+  selectedStatus?: ModelStatus;
+  turnRuntimeMode: AgentRuntimeMode | "default";
+  onTurnRuntimeModeChange: (mode: AgentRuntimeMode | "default") => void;
 }) {
+  const composingRef = useRef(false);
+  const lastCompositionEndRef = useRef(0);
   const canSend = props.selectedReady && !props.sending && (props.value.trim() || props.attachments.length);
   return (
     <form className="composer" onSubmit={props.onSubmit}>
@@ -902,6 +1224,14 @@ function Composer(props: {
         </div>
       ) : null}
 
+      {props.selectedStatus?.type === "agent" ? (
+        <RuntimeModeStrip
+          value={props.turnRuntimeMode}
+          defaultMode={props.selectedStatus.runtime_policy?.mode || "auto"}
+          onChange={props.onTurnRuntimeModeChange}
+        />
+      ) : null}
+
       <div className="composer-row">
         <input
           ref={props.fileInputRef}
@@ -919,8 +1249,20 @@ function Composer(props: {
           placeholder={props.selectedReady ? "输入消息，或上传图片/文件后发送" : "当前模型不可用，请先配置或切换模型"}
           rows={1}
           onChange={(event) => props.onChange(event.target.value)}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+            lastCompositionEndRef.current = Date.now();
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
+              const nativeEvent = event.nativeEvent as KeyboardEvent;
+              const recentlyComposed = Date.now() - lastCompositionEndRef.current < 50;
+              if (composingRef.current || nativeEvent.isComposing || event.keyCode === 229 || recentlyComposed) {
+                return;
+              }
               event.preventDefault();
               props.onSubmit();
             }
@@ -939,6 +1281,37 @@ function Composer(props: {
         )}
       </div>
     </form>
+  );
+}
+
+function RuntimeModeStrip(props: {
+  value: AgentRuntimeMode | "default";
+  defaultMode: AgentRuntimeMode;
+  onChange: (mode: AgentRuntimeMode | "default") => void;
+}) {
+  return (
+    <div className="runtime-strip" aria-label="本轮 Agent 权限">
+      <span>本轮权限</span>
+      <button
+        type="button"
+        className={cn("runtime-chip", props.value === "default" && "selected")}
+        onClick={() => props.onChange("default")}
+      >
+        跟随默认
+        <small>{runtimeModeLabel(props.defaultMode)}</small>
+      </button>
+      {RUNTIME_MODE_OPTIONS.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          className={cn("runtime-chip", props.value === option.id && "selected")}
+          onClick={() => props.onChange(option.id)}
+          title={option.description}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -1136,6 +1509,7 @@ function AgentsView(props: {
   agentForm: AgentForm;
   saving: boolean;
   onFormChange: (form: AgentForm) => void;
+  onRuntimePolicyChange: (patch: Partial<AgentRuntimePolicy>) => void;
   onToggleCapability: (id: string) => void;
   onToggleTool: (id: string) => void;
   onSubmit: (event: FormEvent) => void;
@@ -1181,7 +1555,7 @@ function AgentsView(props: {
             <button key={model.id} type="button" className="config-row" onClick={() => props.onSelectConfiguredModel(model)}>
               <span>
                 <strong>{model.label || model.id}</strong>
-                <small>{model.base_model || "未选择底层模型"} · {model.tools?.length || 0} 个工具</small>
+                <small>{model.base_model || "未选择底层模型"} · {runtimeModeLabel(model.runtime_policy?.mode || "auto")} · {model.tools?.length || 0} 个工具</small>
               </span>
               <ChevronRight size={18} />
             </button>
@@ -1221,6 +1595,7 @@ function AgentsView(props: {
             onChange={(event) => props.onFormChange({ ...props.agentForm, max_steps: Number(event.target.value) })}
           />
         </FormField>
+        <RuntimePolicyEditor policy={props.agentForm.runtime_policy} onChange={props.onRuntimePolicyChange} />
         <ToggleLine checked={props.agentForm.enabled} label="启用这个 Agent" onChange={(checked) => props.onFormChange({ ...props.agentForm, enabled: checked })} />
         <ToolPicker selected={props.agentForm.tools} onToggle={props.onToggleTool} />
         <CapabilityPicker
@@ -1233,6 +1608,60 @@ function AgentsView(props: {
           保存 Agent
         </button>
       </form>
+    </section>
+  );
+}
+
+function RuntimePolicyEditor(props: {
+  policy: AgentRuntimePolicy;
+  onChange: (patch: Partial<AgentRuntimePolicy>) => void;
+}) {
+  const policy = normalizeRuntimePolicy(props.policy);
+  return (
+    <section className="runtime-policy-card">
+      <div className="runtime-policy-head">
+        <span className="eyebrow">运行空间</span>
+        <strong>Agent 运行策略</strong>
+      </div>
+      <FormField label="默认模式">
+        <select value={policy.mode} onChange={(event) => props.onChange({ mode: event.target.value as AgentRuntimeMode })}>
+          {RUNTIME_MODE_OPTIONS.map((option) => (
+            <option key={option.id} value={option.id}>
+              {option.label} · {option.description}
+            </option>
+          ))}
+        </select>
+      </FormField>
+      <FormField label="项目目录">
+        <input value={policy.workspace_root} onChange={(event) => props.onChange({ workspace_root: event.target.value })} />
+      </FormField>
+      <FormField label="沙箱目录">
+        <input value={policy.sandbox_root} onChange={(event) => props.onChange({ sandbox_root: event.target.value })} />
+      </FormField>
+      <FormField label="联网策略">
+        <select value={policy.network_policy} onChange={(event) => props.onChange({ network_policy: event.target.value as AgentRuntimePolicy["network_policy"] })}>
+          <option value="disabled">禁用</option>
+          <option value="localhost">仅本地</option>
+          <option value="internet">允许联网</option>
+        </select>
+      </FormField>
+      <FormField label="保护路径">
+        <textarea
+          rows={5}
+          value={policy.blocked_paths.join("\n")}
+          onChange={(event) => props.onChange({ blocked_paths: parseLines(event.target.value) })}
+        />
+      </FormField>
+      <FormField label="命令白名单">
+        <textarea
+          rows={4}
+          value={policy.command_allowlist.join("\n")}
+          onChange={(event) => props.onChange({ command_allowlist: parseLines(event.target.value) })}
+        />
+      </FormField>
+      <small className="runtime-policy-note">
+        设置保存后立即成为默认策略；正在生成中的回复使用开始时的权限快照。
+      </small>
     </section>
   );
 }
@@ -1314,8 +1743,8 @@ function ToolPicker(props: { selected: string[]; onToggle: (id: string) => void 
       <span>工具</span>
       <div>
         {TOOL_OPTIONS.map((tool) => (
-          <button key={tool} type="button" className={cn("picker-chip", props.selected.includes(tool) && "selected")} onClick={() => props.onToggle(tool)}>
-            {tool}
+          <button key={tool.id} type="button" className={cn("picker-chip", props.selected.includes(tool.id) && "selected")} onClick={() => props.onToggle(tool.id)}>
+            {tool.label}
           </button>
         ))}
       </div>
@@ -1363,6 +1792,79 @@ function primeForms(config: ModelConfigPayload, statuses: ModelStatus[]) {
   void statuses;
 }
 
+function runtimePolicyOverrideForTurn(mode: AgentRuntimeMode | "default"): Partial<AgentRuntimePolicy> | undefined {
+  if (mode === "default") return undefined;
+  return { mode };
+}
+
+function normalizeRuntimePolicy(policy?: Partial<AgentRuntimePolicy>): AgentRuntimePolicy {
+  const mode = isRuntimeMode(policy?.mode) ? policy.mode : DEFAULT_RUNTIME_POLICY.mode;
+  const networkPolicy = ["disabled", "localhost", "internet"].includes(policy?.network_policy || "")
+    ? policy?.network_policy
+    : DEFAULT_RUNTIME_POLICY.network_policy;
+  return {
+    ...DEFAULT_RUNTIME_POLICY,
+    ...policy,
+    mode,
+    network_policy: networkPolicy as AgentRuntimePolicy["network_policy"],
+    blocked_paths: normalizeTextList(policy?.blocked_paths, DEFAULT_RUNTIME_POLICY.blocked_paths),
+    command_allowlist: normalizeTextList(policy?.command_allowlist, DEFAULT_RUNTIME_POLICY.command_allowlist),
+    approval_required: normalizeTextList(policy?.approval_required, DEFAULT_RUNTIME_POLICY.approval_required),
+  };
+}
+
+function normalizeTextList(value: unknown, fallback: string[]) {
+  if (!Array.isArray(value)) return fallback;
+  const result = value.map((item) => String(item || "").trim()).filter(Boolean);
+  return result.length ? result : fallback;
+}
+
+function parseLines(value: string) {
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function isRuntimeMode(value: unknown): value is AgentRuntimeMode {
+  return RUNTIME_MODE_OPTIONS.some((option) => option.id === value);
+}
+
+function runtimeModeLabel(mode: string) {
+  return RUNTIME_MODE_OPTIONS.find((option) => option.id === mode)?.label || mode;
+}
+
+function activeWorkflowTask(session: ChatSession | null): WorkflowTask | undefined {
+  const tasks = session?.tasks || [];
+  return [...tasks].reverse().find((task) => ["active", "blocked", "review"].includes(task.status)) || tasks[tasks.length - 1];
+}
+
+function latestWorkflowRun(session: ChatSession | null): WorkflowRun | undefined {
+  const runs = session?.runs || [];
+  return runs[runs.length - 1];
+}
+
+function pendingWorkflowApprovals(session: ChatSession | null): WorkflowApproval[] {
+  return (session?.approvals || []).filter((approval) => approval.status === "pending");
+}
+
+function workflowStatusLabel(status: string) {
+  const labels: Record<string, string> = {
+    active: "进行中",
+    review: "待审批",
+    blocked: "受阻",
+    done: "完成",
+    running: "运行中",
+    completed: "已完成",
+    failed: "失败",
+    stopped: "已停止",
+    pending: "待审批",
+    approved: "已批准",
+    rejected: "已拒绝",
+  };
+  return labels[status] || status;
+}
+
 function configToStatus(config: ModelConfig): ModelStatus {
   return {
     id: config.id,
@@ -1383,6 +1885,7 @@ function configToStatus(config: ModelConfig): ModelStatus {
     runtime: config.runtime,
     approval_required: config.approval_required,
     max_steps: config.max_steps,
+    runtime_policy: config.runtime_policy,
     source: config.source,
   };
 }
@@ -1432,6 +1935,10 @@ function toggleValue(values: string[], value: string) {
 function errorMessage(error: unknown) {
   if (error instanceof Error) return error.message;
   return String(error || "未知错误");
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 export default App;

@@ -1,5 +1,6 @@
 import type {
   AgentForm,
+  AgentRuntimePolicy,
   ApiModelForm,
   ChatSession,
   DraftAttachment,
@@ -73,11 +74,52 @@ export async function stopSession(id: string) {
   );
 }
 
+export async function createWorkflowTask(sessionId: string, title = "") {
+  return json<ChatSession>(
+    await fetch(`/api/chat/session/${encodeURIComponent(sessionId)}/task`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    }),
+  );
+}
+
+export async function decideWorkflowApproval(sessionId: string, approvalId: string, status: "approved" | "rejected", note = "") {
+  return json<ChatSession>(
+    await fetch(`/api/chat/session/${encodeURIComponent(sessionId)}/approval/${encodeURIComponent(approvalId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status, note }),
+    }),
+  );
+}
+
+export async function recoverWorkflowRun(sessionId: string, runId: string) {
+  return json<ChatSession>(
+    await fetch(`/api/chat/session/${encodeURIComponent(sessionId)}/run/${encodeURIComponent(runId)}/recover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    }),
+  );
+}
+
+export async function saveWorkflowLearning(sessionId: string, runId = "") {
+  return json<ChatSession>(
+    await fetch(`/api/chat/session/${encodeURIComponent(sessionId)}/learning`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run_id: runId }),
+    }),
+  );
+}
+
 export async function sendMessageFallback(params: {
   sessionId: string;
   content: string;
   model: string;
   attachments: DraftAttachment[];
+  runtimePolicyOverride?: Partial<AgentRuntimePolicy>;
 }) {
   return json<ChatSession>(
     await fetch(`/api/chat/session/${encodeURIComponent(params.sessionId)}/message`, {
@@ -87,6 +129,7 @@ export async function sendMessageFallback(params: {
         content: params.content,
         model: params.model,
         attachments: params.attachments.map(({ id: _id, data_url: _dataUrl, ...attachment }) => attachment),
+        runtime_policy_override: params.runtimePolicyOverride,
       }),
     }),
   );
@@ -97,6 +140,7 @@ export async function sendMessageStream(params: {
   content: string;
   model: string;
   attachments: DraftAttachment[];
+  runtimePolicyOverride?: Partial<AgentRuntimePolicy>;
   signal: AbortSignal;
   onEvent: (event: StreamEvent) => void;
 }) {
@@ -107,6 +151,7 @@ export async function sendMessageStream(params: {
       content: params.content,
       model: params.model,
       attachments: params.attachments.map(({ id: _id, data_url: _dataUrl, ...attachment }) => attachment),
+      runtime_policy_override: params.runtimePolicyOverride,
     }),
     signal: params.signal,
   });

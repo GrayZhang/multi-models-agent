@@ -144,6 +144,47 @@ ai_debate/agent_tools.py
 - `model_registry.py`：扩展 `ModelConfig`，支持 `type = "agent"`、`base_model`、`approval_required`、`max_steps`。
 - `web.py`：路由和 SSE 事件转发，不承载复杂 agent 逻辑。
 
+当前实现已经包含一组受控本地开发工具：
+
+- `fs.write` / `fs.patch`：只能写入项目目录内的非屏蔽路径，拒绝 `.git`、`chats`、`debates`、`logs`、`web_inputs`、`frontend/node_modules`、`frontend/dist` 等目录。
+- `shell.run`：只允许白名单开发命令，例如 `./scripts/bootstrap.sh`、`./scripts/doctor.sh`、`npm run build`、`python3 -m py_compile ...`、只读 `git status/diff`；拒绝 `doctor.sh --smoke`、shell 操作符和破坏性命令。
+- `web.start` / `web.check`：只针对 `localhost` / `127.0.0.1`，默认检查 `http://127.0.0.1:8787/api/health` 和 `/api/models/status`。
+- `ai.delegate`：当 Agent 声明能力但当前本地工具不足时，自动委托具备对应能力的非 Agent 模型补位。
+
+这些工具默认仍由用户手动选择 Agent 后触发，不把产品改回自动辩论流水线。
+
+### 运行策略
+
+当前 Agent 支持 `runtime_policy`，用于控制每一轮能不能读文件、写文件、打补丁、跑命令或启动服务。
+
+```toml
+runtime_policy = {
+  mode = "auto",
+  workspace_root = ".",
+  sandbox_root = ".agent_sandbox",
+  network_policy = "localhost",
+  blocked_paths = [".env", ".env.local", ".git", ".agent_sandbox", "chats", "debates", "logs", "web_inputs", "config/models.local.toml"],
+  command_allowlist = ["./scripts/doctor.sh", "./scripts/bootstrap.sh", "npm run build", "python3 -m py_compile", "git status", "git diff"],
+  approval_required = ["doctor_smoke", "destructive_shell", "sensitive_paths"]
+}
+```
+
+模式含义：
+
+| Mode | 行为 |
+| --- | --- |
+| `read_only` | 只允许只读工具，例如模型状态、项目搜索、文件读取和 `web.check`。 |
+| `sandbox` | 写文件、打补丁和运行命令会落在 `.agent_sandbox/worktrees/<chat_id>/` 的项目副本里；不允许 `web.start`。 |
+| `project` | 允许直接改当前项目目录，但仍受保护路径、命令白名单和 localhost 限制。 |
+| `auto` | 每轮按用户指令判断：解释/分析走只读，试一下走沙箱，直接改/修复/跑构建走项目目录。 |
+
+前端有两层控制：
+
+- Agent 设置页保存默认 `runtime_policy`，保存后下一轮生效。
+- 聊天输入框上方提供“本轮权限”快捷切换；如果选择“跟随默认”，就使用 Agent 配置里的 `mode`。
+
+后端会在工具执行入口再次校验策略，所以前端参数不能绕过保护路径或命令白名单。
+
 ### 调用入口
 
 现有入口：

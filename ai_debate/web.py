@@ -32,11 +32,22 @@ from ai_debate.model_registry import (
     all_model_statuses,
     call_api_model,
     get_model_config,
+    load_model_configs,
     model_config_payload,
     model_status as registry_model_status,
     runtime_model_for_config,
     save_agent_model,
     save_api_model,
+)
+from ai_debate.workflow import (
+    build_recovery_prompt,
+    create_learning,
+    create_task_from_latest_user,
+    decide_approval,
+    finish_run,
+    record_events_from_metadata,
+    record_run_event,
+    start_run,
 )
 
 
@@ -774,6 +785,7 @@ def run_model_cancellable(
     on_delta=None,
     on_event=None,
     session: dict | None = None,
+    runtime_policy_override: dict | None = None,
 ) -> dict:
     if config.type == "agent":
         return run_agent_model_cancellable(
@@ -786,12 +798,53 @@ def run_model_cancellable(
             on_delta=on_delta,
             on_event=on_event,
             session=session,
+            runtime_policy_override=runtime_policy_override,
         )
     if config.type == "cli":
         return run_cli_model_cancellable(chat_id, config, prompt, output_path, task_dir, timeout, on_delta)
     if config.type == "api":
         return run_api_model_cancellable(chat_id, config, prompt, output_path, timeout, on_delta)
     raise ModelCallError(f"模型 {config.id} 暂不支持类型：{config.type}")
+
+
+def select_agent_delegate_model(agent_config: ModelConfig, base_config: ModelConfig, capability_needs: list[str]) -> dict | None:
+    required = set(capability_needs or [])
+    if not required:
+        return None
+
+    candidates: list[tuple[tuple[int, int, str], dict]] = []
+    for candidate in load_model_configs(include_disabled=False):
+        if candidate.type == "agent" or candidate.id == agent_config.id:
+            continue
+        capabilities = set(candidate.capabilities or [])
+        if not required.issubset(capabilities):
+            continue
+        status = registry_model_status(candidate, smoke=False)
+        if not (status.get("ready") or status.get("online")):
+            continue
+        priority = (
+            0 if candidate.id == base_config.id else 1,
+            0 if candidate.type == "cli" else 1,
+            candidate.label.lower(),
+        )
+        candidates.append(
+            (
+                priority,
+                {
+                    "id": candidate.id,
+                    "label": candidate.label,
+                    "type": candidate.type,
+                    "capabilities": candidate.capabilities,
+                    "runtime_model": status.get("runtime_model") or candidate.model or candidate.id,
+                    "status": status.get("status"),
+                },
+            )
+        )
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
 
 
 def run_agent_model_cancellable(
@@ -804,6 +857,7 @@ def run_agent_model_cancellable(
     on_delta=None,
     on_event=None,
     session: dict | None = None,
+    runtime_policy_override: dict | None = None,
 ) -> dict:
     if not config.base_model:
         raise ModelCallError(f"Agent {config.id} 缺少 base_model。")
@@ -834,6 +888,36 @@ def run_agent_model_cancellable(
             raise ModelCallError(f"Agent {config.id} 的 base_model 没有生成输出。")
         return base_output_path.read_text(encoding="utf-8").strip(), metadata
 
+    def select_delegate_model(capability_needs: list[str], _agent_config: ModelConfig, _tool_results: list[dict]) -> dict | None:
+        return select_agent_delegate_model(config, base_config, capability_needs)
+
+    def run_delegate_model(delegate_prompt: str, delegate: dict, delegate_on_delta=None) -> tuple[str, dict]:
+        delegate_id = str(delegate.get("id") or "").strip()
+        delegate_config = get_model_config(delegate_id)
+        if not delegate_config:
+            raise ModelCallError(f"委托模型不可用：{delegate_id}")
+        if delegate_config.type == "agent":
+            raise ModelCallError("不能把 Agent 委托给另一个 Agent。")
+        delegate_output_path = output_path.with_name(
+            f"{output_path.name}.delegate-{slugify(delegate_config.id, 'model')}.tmp"
+        )
+        try:
+            metadata = run_model_cancellable(
+                chat_id,
+                delegate_config,
+                delegate_prompt,
+                delegate_output_path,
+                task_dir,
+                timeout,
+                on_delta=delegate_on_delta,
+                session=agent_session,
+            )
+            if not delegate_output_path.exists():
+                raise ModelCallError(f"委托模型 {delegate_config.id} 没有生成输出。")
+            return delegate_output_path.read_text(encoding="utf-8").strip(), metadata
+        finally:
+            delegate_output_path.unlink(missing_ok=True)
+
     try:
         raw_text, metadata = run_native_agent(
             config,
@@ -842,6 +926,9 @@ def run_agent_model_cancellable(
             run_base_model,
             on_delta=on_delta,
             on_event=on_event,
+            select_delegate_model=select_delegate_model,
+            run_delegate_model=run_delegate_model,
+            runtime_policy_override=runtime_policy_override,
         )
     finally:
         base_output_path.unlink(missing_ok=True)
@@ -1339,6 +1426,7 @@ def prepare_chat_message(
     model: str,
     timeout: int = 900,
     attachments: list[dict] | None = None,
+    runtime_policy_override: dict | None = None,
 ) -> tuple[dict, dict]:
     content = content.strip()
     model = (model or "").strip() or "codex"
@@ -1365,6 +1453,19 @@ def prepare_chat_message(
             session["title"] = title_from_message(content) if content else saved_attachments[0]["name"]
         pending_message = new_message("assistant", "正在生成...", model)
         pending_message["pending"] = True
+        workflow_run = start_run(
+            session,
+            model=model,
+            model_type=config.type,
+            user_message=user_message,
+            pending_message_id=pending_message["id"],
+            runtime_policy_override=runtime_policy_override if isinstance(runtime_policy_override, dict) else {},
+        )
+        if workflow_run:
+            pending_message["run_id"] = workflow_run["id"]
+            if workflow_run.get("task_id"):
+                user_message["task_id"] = workflow_run["task_id"]
+                pending_message["task_id"] = workflow_run["task_id"]
         session["messages"].append(pending_message)
         session["status"] = "running"
         session["active_model"] = model
@@ -1385,6 +1486,9 @@ def prepare_chat_message(
         "session": session,
         "response_path": response_path,
         "timeout": timeout,
+        "runtime_policy_override": runtime_policy_override if isinstance(runtime_policy_override, dict) else {},
+        "run_id": workflow_run["id"] if workflow_run else "",
+        "task_id": workflow_run.get("task_id") if workflow_run else "",
     }
     return public_chat(session), call
 
@@ -1394,6 +1498,7 @@ def run_chat_turn(call: dict) -> None:
     model = call["model"]
     config = call["config"]
     response_path = call["response_path"]
+    run_id = call.get("run_id") or ""
     try:
         metadata = run_model_cancellable(
             chat_id,
@@ -1403,12 +1508,17 @@ def run_chat_turn(call: dict) -> None:
             chat_session_dir(chat_id),
             call["timeout"],
             session=call.get("session"),
+            runtime_policy_override=call.get("runtime_policy_override"),
         )
         response_text = response_path.read_text(encoding="utf-8").strip()
     except ChatCallStopped:
         with CHAT_LOCK:
             stopped_session = load_chat(chat_id)
-            append_or_replace_pending(stopped_session, new_message("status", f"已停止 {model} 的当前回复。", model))
+            status_message = new_message("status", f"已停止 {model} 的当前回复。", model)
+            if run_id:
+                status_message["run_id"] = run_id
+            append_or_replace_pending(stopped_session, status_message)
+            finish_run(stopped_session, run_id, status="stopped", message_id=status_message["id"], summary=status_message["content"])
             stopped_session["status"] = "idle"
             stopped_session.pop("active_model", None)
             stopped_session.pop("active_started_at", None)
@@ -1418,7 +1528,11 @@ def run_chat_turn(call: dict) -> None:
     except (ModelCallError, subprocess.TimeoutExpired) as exc:
         with CHAT_LOCK:
             failed_session = load_chat(chat_id)
-            append_or_replace_pending(failed_session, new_message("error", f"{model} 调用失败：{exc}", model))
+            error_message = new_message("error", f"{model} 调用失败：{exc}", model)
+            if run_id:
+                error_message["run_id"] = run_id
+            append_or_replace_pending(failed_session, error_message)
+            finish_run(failed_session, run_id, status="failed", message_id=error_message["id"], error=str(exc))
             failed_session["status"] = "idle"
             failed_session.pop("active_model", None)
             failed_session.pop("active_started_at", None)
@@ -1428,10 +1542,11 @@ def run_chat_turn(call: dict) -> None:
     except Exception as exc:
         with CHAT_LOCK:
             failed_session = load_chat(chat_id)
-            append_or_replace_pending(
-                failed_session,
-                new_message("error", f"{model} 调用失败：未预期错误：{exc}", model),
-            )
+            error_message = new_message("error", f"{model} 调用失败：未预期错误：{exc}", model)
+            if run_id:
+                error_message["run_id"] = run_id
+            append_or_replace_pending(failed_session, error_message)
+            finish_run(failed_session, run_id, status="failed", message_id=error_message["id"], error=str(exc))
             failed_session["status"] = "idle"
             failed_session.pop("active_model", None)
             failed_session.pop("active_started_at", None)
@@ -1449,7 +1564,20 @@ def run_chat_turn(call: dict) -> None:
         agent_events = metadata.get("agent_events") or metadata.get("events") or []
         if agent_events:
             assistant_message["agent_events"] = agent_events
+        if run_id:
+            assistant_message["run_id"] = run_id
+            if call.get("task_id"):
+                assistant_message["task_id"] = call.get("task_id")
         assistant_message["source"] = metadata
+        record_events_from_metadata(finished_session, run_id, metadata)
+        finish_run(
+            finished_session,
+            run_id,
+            status="completed",
+            message_id=assistant_message["id"],
+            summary=answer_text,
+            metadata=metadata,
+        )
         append_or_replace_pending(finished_session, assistant_message)
         finished_session["status"] = "idle"
         finished_session.pop("active_model", None)
@@ -1463,6 +1591,7 @@ def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict
     model = call["model"]
     config = call["config"]
     response_path = call["response_path"]
+    run_id = call.get("run_id") or ""
     stream_state = {
         "raw": "",
         "agent_events": [],
@@ -1496,9 +1625,10 @@ def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict
         stream_state["last_event_saved_at"] = now
         with CHAT_LOCK:
             session = load_chat(chat_id)
-            if update_pending_message_agent_events(session, stream_state["agent_events"]):
-                session["updated_at"] = current_iso()
-                save_chat(session)
+            record_run_event(session, run_id, event)
+            update_pending_message_agent_events(session, stream_state["agent_events"])
+            session["updated_at"] = current_iso()
+            save_chat(session)
 
     try:
         metadata = run_model_cancellable(
@@ -1511,12 +1641,17 @@ def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict
             on_delta=handle_delta,
             on_event=handle_agent_event,
             session=call.get("session"),
+            runtime_policy_override=call.get("runtime_policy_override"),
         )
         response_text = response_path.read_text(encoding="utf-8").strip()
     except ChatCallStopped:
         with CHAT_LOCK:
             stopped_session = load_chat(chat_id)
-            append_or_replace_pending(stopped_session, new_message("status", f"已停止 {model} 的当前回复。", model))
+            status_message = new_message("status", f"已停止 {model} 的当前回复。", model)
+            if run_id:
+                status_message["run_id"] = run_id
+            append_or_replace_pending(stopped_session, status_message)
+            finish_run(stopped_session, run_id, status="stopped", message_id=status_message["id"], summary=status_message["content"])
             stopped_session["status"] = "idle"
             stopped_session.pop("active_model", None)
             stopped_session.pop("active_started_at", None)
@@ -1526,7 +1661,11 @@ def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict
     except (ModelCallError, subprocess.TimeoutExpired) as exc:
         with CHAT_LOCK:
             failed_session = load_chat(chat_id)
-            append_or_replace_pending(failed_session, new_message("error", f"{model} 调用失败：{exc}", model))
+            error_message = new_message("error", f"{model} 调用失败：{exc}", model)
+            if run_id:
+                error_message["run_id"] = run_id
+            append_or_replace_pending(failed_session, error_message)
+            finish_run(failed_session, run_id, status="failed", message_id=error_message["id"], error=str(exc))
             failed_session["status"] = "idle"
             failed_session.pop("active_model", None)
             failed_session.pop("active_started_at", None)
@@ -1536,10 +1675,11 @@ def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict
     except Exception as exc:
         with CHAT_LOCK:
             failed_session = load_chat(chat_id)
-            append_or_replace_pending(
-                failed_session,
-                new_message("error", f"{model} 调用失败：未预期错误：{exc}", model),
-            )
+            error_message = new_message("error", f"{model} 调用失败：未预期错误：{exc}", model)
+            if run_id:
+                error_message["run_id"] = run_id
+            append_or_replace_pending(failed_session, error_message)
+            finish_run(failed_session, run_id, status="failed", message_id=error_message["id"], error=str(exc))
             failed_session["status"] = "idle"
             failed_session.pop("active_model", None)
             failed_session.pop("active_started_at", None)
@@ -1557,7 +1697,20 @@ def run_chat_turn_stream(call: dict, on_delta, on_event=None) -> tuple[str, dict
         agent_events = metadata.get("agent_events") or metadata.get("events") or stream_state["agent_events"]
         if agent_events:
             assistant_message["agent_events"] = agent_events
+        if run_id:
+            assistant_message["run_id"] = run_id
+            if call.get("task_id"):
+                assistant_message["task_id"] = call.get("task_id")
         assistant_message["source"] = metadata
+        record_events_from_metadata(finished_session, run_id, metadata)
+        finish_run(
+            finished_session,
+            run_id,
+            status="completed",
+            message_id=assistant_message["id"],
+            summary=answer_text,
+            metadata=metadata,
+        )
         append_or_replace_pending(finished_session, assistant_message)
         finished_session["status"] = "idle"
         finished_session.pop("active_model", None)
@@ -1573,11 +1726,76 @@ def start_chat_message(
     model: str,
     timeout: int = 900,
     attachments: list[dict] | None = None,
+    runtime_policy_override: dict | None = None,
 ) -> dict:
-    session, call = prepare_chat_message(chat_id, content, model, timeout, attachments)
+    session, call = prepare_chat_message(chat_id, content, model, timeout, attachments, runtime_policy_override)
     thread = threading.Thread(target=run_chat_turn, args=(call,), daemon=True)
     thread.start()
     return session
+
+
+def create_chat_task(chat_id: str, payload: dict | None = None) -> dict:
+    payload = payload or {}
+    with CHAT_LOCK:
+        session = load_chat(chat_id)
+        task = create_task_from_latest_user(session, str(payload.get("title") or ""))
+        status_message = new_message("status", f"已升级为任务：{task['title']}", "workflow")
+        status_message["task_id"] = task["id"]
+        session.setdefault("messages", []).append(status_message)
+        session["updated_at"] = current_iso()
+        save_chat(session)
+        return public_chat(session)
+
+
+def decide_chat_approval(chat_id: str, approval_id: str, payload: dict | None = None) -> dict:
+    payload = payload or {}
+    status = str(payload.get("status") or "approved")
+    note = str(payload.get("note") or "")
+    with CHAT_LOCK:
+        session = load_chat(chat_id)
+        approval = decide_approval(session, approval_id, status, note)
+        label = "已批准" if approval["status"] == "approved" else "已拒绝"
+        status_message = new_message("status", f"{label} Agent 操作：{approval.get('action')}", "workflow")
+        status_message["approval_id"] = approval["id"]
+        if approval.get("run_id"):
+            status_message["run_id"] = approval["run_id"]
+        if approval.get("task_id"):
+            status_message["task_id"] = approval["task_id"]
+        session.setdefault("messages", []).append(status_message)
+        session["updated_at"] = current_iso()
+        save_chat(session)
+        return public_chat(session)
+
+
+def create_chat_learning(chat_id: str, payload: dict | None = None) -> dict:
+    payload = payload or {}
+    with CHAT_LOCK:
+        session = load_chat(chat_id)
+        learning = create_learning(
+            session,
+            run_id=str(payload.get("run_id") or ""),
+            title=str(payload.get("title") or ""),
+            content=str(payload.get("content") or ""),
+        )
+        status_message = new_message("status", f"已保存复用经验：{learning['title']}", "workflow")
+        status_message["learning_id"] = learning["id"]
+        if learning.get("run_id"):
+            status_message["run_id"] = learning["run_id"]
+        if learning.get("task_id"):
+            status_message["task_id"] = learning["task_id"]
+        session.setdefault("messages", []).append(status_message)
+        session["updated_at"] = current_iso()
+        save_chat(session)
+        return public_chat(session)
+
+
+def start_recovery_message(chat_id: str, run_id: str, timeout: int = 900) -> dict:
+    with CHAT_LOCK:
+        session = load_chat(chat_id)
+        model, content = build_recovery_prompt(session, run_id)
+    if not model:
+        raise ValueError("run has no model to recover")
+    return start_chat_message(chat_id, content, model, timeout=timeout)
 
 
 class DebateDeskHandler(BaseHTTPRequestHandler):
@@ -1664,6 +1882,34 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
                 with CHAT_LOCK:
                     session = public_chat(create_chat_session(payload.get("title") or "new chat"))
                 return json_response(self, session, HTTPStatus.CREATED)
+            if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/task"):
+                payload = read_body(self)
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 5:
+                    return json_response(self, {"error": "invalid chat path"}, HTTPStatus.NOT_FOUND)
+                session = create_chat_task(parts[3], payload)
+                return json_response(self, session)
+            if "/approval/" in parsed.path and parsed.path.startswith("/api/chat/session/"):
+                payload = read_body(self)
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 6:
+                    return json_response(self, {"error": "invalid approval path"}, HTTPStatus.NOT_FOUND)
+                session = decide_chat_approval(parts[3], parts[5], payload)
+                return json_response(self, session)
+            if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/learning"):
+                payload = read_body(self)
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 5:
+                    return json_response(self, {"error": "invalid learning path"}, HTTPStatus.NOT_FOUND)
+                session = create_chat_learning(parts[3], payload)
+                return json_response(self, session)
+            if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/recover"):
+                payload = read_body(self)
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) != 7 or parts[4] != "run":
+                    return json_response(self, {"error": "invalid recovery path"}, HTTPStatus.NOT_FOUND)
+                session = start_recovery_message(parts[3], parts[5], timeout=int(payload.get("timeout") or 900))
+                return json_response(self, session)
             if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/message/stream"):
                 payload = read_body(self)
                 parts = parsed.path.strip("/").split("/")
@@ -1675,6 +1921,7 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
                     model=payload.get("model") or "codex",
                     timeout=int(payload.get("timeout") or 900),
                     attachments=payload.get("attachments") or [],
+                    runtime_policy_override=payload.get("runtime_policy_override") or {},
                 )
             if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/message"):
                 payload = read_body(self)
@@ -1687,6 +1934,7 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
                     model=payload.get("model") or "codex",
                     timeout=int(payload.get("timeout") or 900),
                     attachments=payload.get("attachments") or [],
+                    runtime_policy_override=payload.get("runtime_policy_override") or {},
                 )
                 return json_response(self, session)
             if parsed.path.startswith("/api/chat/session/") and parsed.path.endswith("/stop"):
@@ -1728,8 +1976,9 @@ class DebateDeskHandler(BaseHTTPRequestHandler):
         model: str,
         timeout: int,
         attachments: list[dict],
+        runtime_policy_override: dict | None = None,
     ) -> None:
-        session, call = prepare_chat_message(chat_id, content, model, timeout, attachments)
+        session, call = prepare_chat_message(chat_id, content, model, timeout, attachments, runtime_policy_override)
         start_sse_response(self)
         connected = {"ok": sse_send(self, "session", {"session": session})}
 

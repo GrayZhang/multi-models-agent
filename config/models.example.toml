@@ -41,12 +41,18 @@ type = "agent"
 label = "Agent · 本地开发助手"
 base_model = "codex"
 runtime = "native"
-capabilities = ["text", "files", "file_read", "streaming"]
+capabilities = ["text", "files", "file_read", "streaming", "web_search", "web_fetch"]
 tools = [
   "app.get_state",
   "models.status",
   "project.search",
-  "chat.summarize"
+  "chat.summarize",
+  "ai.delegate",
+  "fs.write",
+  "fs.patch",
+  "shell.run",
+  "web.start",
+  "web.check"
 ]
 approval_required = [
   "doctor.smoke",
@@ -54,3 +60,4 @@ approval_required = [
 ]
 max_steps = 6
 timeout = 900
+runtime_policy = { mode = "auto", workspace_root = ".", sandbox_root = ".agent_sandbox", network_policy = "localhost", blocked_paths = [".env", ".env.local", ".git", ".agent_sandbox", "chats", "debates", "logs", "web_inputs", "video", "config/models.local.toml", "frontend/node_modules", "frontend/dist"], command_allowlist = ["./scripts/doctor.sh", "./scripts/bootstrap.sh", "npm run build", "python3 -m py_compile", "git status", "git diff"], approval_required = ["doctor_smoke", "destructive_shell", "sensitive_paths"] }
